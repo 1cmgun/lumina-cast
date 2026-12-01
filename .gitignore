@@ -1,0 +1,20 @@
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+coverage/
+*.iml
+.idea/
+.vscode/
+.DS_Store
+.workbuddy-ai/
+
+# Generated platform shells (can be regenerated via scripts/bootstrap_platforms.sh)
+ios/Pods/
+ios/.symlinks/
+ios/Flutter/ephemeral/
+android/.gradle/
+android/local.properties
