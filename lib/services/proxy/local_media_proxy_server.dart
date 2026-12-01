@@ -1,0 +1,444 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:network_info_plus/network_info_plus.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
+
+import '../../core/constants.dart';
+import '../../models/cast_device.dart';
+import '../../models/media_item.dart';
+import '../../models/webdav_source.dart';
+import '../webdav/webdav_client.dart';
+import 'subtitle_converter.dart';
+
+final localProxyProvider = Provider<LocalMediaProxyServer>((ref) {
+  final server = LocalMediaProxyServer();
+  ref.onDispose(() => server.stop());
+  return server;
+});
+
+class RegisteredCastMedia {
+  const RegisteredCastMedia({
+    required this.token,
+    required this.streamUrl,
+    required this.hlsUrl,
+    required this.subtitleUrls,
+    required this.mimeType,
+  });
+
+  final String token;
+  final String streamUrl;
+  final String hlsUrl;
+  final List<String> subtitleUrls;
+  final String mimeType;
+}
+
+class _ProxySession {
+  _ProxySession({
+    required this.token,
+    required this.source,
+    required this.password,
+    required this.media,
+  });
+
+  final String token;
+  final WebDavSource source;
+  final String password;
+  final MediaItem media;
+
+  Uri? cachedDirectUri;
+  DateTime? cachedAt;
+  String? hlsOutputDir;
+}
+
+class LocalMediaProxyServer {
+  static const MethodChannel _transcodeChannel =
+      MethodChannel('com.luminacast/transcode');
+
+  HttpServer? _server;
+  int _port = 0;
+  final Map<String, _ProxySession> _sessions = {};
+  final _uuid = const Uuid();
+  final NetworkInfo _networkInfo = NetworkInfo();
+
+  bool get isRunning => _server != null;
+  int get port => _port;
+
+  Future<void> start() async {
+    if (_server != null) return;
+    _server = await HttpServer.bind(
+      InternetAddress.anyIPv4,
+      0,
+      shared: true,
+    );
+    _port = _server!.port;
+    _server!.listen(
+      _handleRequest,
+      onError: (_) {},
+      cancelOnError: false,
+    );
+  }
+
+  Future<void> stop() async {
+    await _server?.close(force: true);
+    _server = null;
+    _port = 0;
+    _sessions.clear();
+  }
+
+  Future<String> getLocalLanIp() async {
+    try {
+      final wifiIp = await _networkInfo.getWifiIP();
+      if (wifiIp != null && _isPrivateIpv4(wifiIp)) {
+        return wifiIp;
+      }
+    } catch (_) {}
+
+    final interfaces = await NetworkInterface.list(
+      type: InternetAddressType.IPv4,
+      includeLoopback: false,
+    );
+    for (final iface in interfaces) {
+      for (final addr in iface.addresses) {
+        if (_isPrivateIpv4(addr.address)) {
+          return addr.address;
+        }
+      }
+    }
+    return '127.0.0.1';
+  }
+
+  bool _isPrivateIpv4(String ip) {
+    return ip.startsWith('192.168.') ||
+        ip.startsWith('10.') ||
+        RegExp(r'^172\.(1[6-9]|2\d|3[0-1])\.').hasMatch(ip);
+  }
+
+  Future<RegisteredCastMedia> registerMedia({
+    required WebDavSource source,
+    required String password,
+    required MediaItem media,
+  }) async {
+    if (_server == null) {
+      await start();
+    }
+
+    final token = _uuid.v4().replaceAll('-', '');
+    _sessions[token] = _ProxySession(
+      token: token,
+      source: source,
+      password: password,
+      media: media,
+    );
+
+    final lanIp = await getLocalLanIp();
+    final safeName = Uri.encodeComponent(media.fileName);
+    final base = 'http://$lanIp:$_port';
+
+    final subUrls = <String>[];
+    for (var i = 0; i < media.subtitles.length; i++) {
+      subUrls.add('$base/subtitle/$token/$i.vtt');
+    }
+
+    return RegisteredCastMedia(
+      token: token,
+      streamUrl: '$base/stream/$token/$safeName',
+      hlsUrl: '$base/hls/$token/index.m3u8',
+      subtitleUrls: subUrls,
+      mimeType: AppConstants.mimeTypeForExt(media.extension),
+    );
+  }
+
+  String chooseBestStreamUrl(
+    RegisteredCastMedia registered,
+    MediaItem item,
+    CastStreamMode mode,
+  ) {
+    if (mode == CastStreamMode.hlsTranscode) {
+      return registered.hlsUrl;
+    }
+    if (mode == CastStreamMode.directProxy) {
+      return registered.streamUrl;
+    }
+    final isDirectPlayable =
+        AppConstants.directPlayExtensions.contains(item.extension.toLowerCase());
+    return isDirectPlayable ? registered.streamUrl : registered.streamUrl;
+  }
+
+  Future<void> _handleRequest(HttpRequest request) async {
+    _applyCorsHeaders(request.response);
+
+    if (request.method == 'OPTIONS') {
+      request.response.statusCode = HttpStatus.noContent;
+      await request.response.close();
+      return;
+    }
+
+    final segments = request.uri.pathSegments;
+    if (segments.length < 2) {
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+
+    final route = segments[0];
+    final token = segments[1];
+    final session = _sessions[token];
+    if (session == null) {
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+
+    try {
+      if (route == 'stream') {
+        await _serveWebDavStream(request, session);
+      } else if (route == 'subtitle' && segments.length >= 3) {
+        await _serveSubtitle(request, session, segments[2]);
+      } else if (route == 'hls' && segments.length >= 3) {
+        await _serveHlsSegment(request, session, segments.sublist(2).join('/'));
+      } else {
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+      }
+    } catch (e) {
+      try {
+        request.response.statusCode = HttpStatus.internalServerError;
+        request.response.write('Proxy error: $e');
+        await request.response.close();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _serveWebDavStream(
+    HttpRequest request,
+    _ProxySession session,
+  ) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15);
+    if (session.source.allowInsecureTls) {
+      client.badCertificateCallback = (cert, host, port) => true;
+    }
+
+    try {
+      final davClient = WebDavClient(
+        source: session.source,
+        password: session.password,
+      );
+      final originUri = davClient.buildUri(session.media.remotePath);
+      final authHeader = davClient.basicAuthHeader;
+      davClient.close();
+
+      final targetUri = _isCachedUriValid(session)
+          ? session.cachedDirectUri!
+          : originUri;
+
+      final upstreamResp = await _sendWithSafeRedirect(
+        client: client,
+        method: request.method == 'HEAD' ? 'HEAD' : 'GET',
+        initialUri: targetUri,
+        originHost: originUri.host,
+        authHeader: authHeader,
+        rangeHeader: request.headers.value(HttpHeaders.rangeHeader),
+        ifRangeHeader: request.headers.value(HttpHeaders.ifRangeHeader),
+        session: session,
+      );
+
+      request.response.statusCode = upstreamResp.statusCode;
+
+      final contentType =
+          AppConstants.mimeTypeForExt(session.media.extension);
+      request.response.headers.set(HttpHeaders.contentTypeHeader, contentType);
+      request.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+
+      final contentRange =
+          upstreamResp.headers.value(HttpHeaders.contentRangeHeader);
+      if (contentRange != null) {
+        request.response.headers
+            .set(HttpHeaders.contentRangeHeader, contentRange);
+      }
+
+      if (upstreamResp.contentLength >= 0) {
+        request.response.contentLength = upstreamResp.contentLength;
+      }
+
+      if (request.method == 'HEAD') {
+        await upstreamResp.drain<void>();
+        await request.response.close();
+        return;
+      }
+
+      await upstreamResp.pipe(request.response);
+    } finally {
+      client.close();
+    }
+  }
+
+  bool _isCachedUriValid(_ProxySession session) {
+    if (session.cachedDirectUri == null || session.cachedAt == null) {
+      return false;
+    }
+    return DateTime.now().difference(session.cachedAt!) <
+        const Duration(minutes: 10);
+  }
+
+  /// Manually follows 301/302/307/308 redirects so we only send Basic Auth
+  /// to the original WebDAV host and strip it for third-party CDN URLs.
+  Future<HttpClientResponse> _sendWithSafeRedirect({
+    required HttpClient client,
+    required String method,
+    required Uri initialUri,
+    required String originHost,
+    required String authHeader,
+    String? rangeHeader,
+    String? ifRangeHeader,
+    required _ProxySession session,
+  }) async {
+    var currentUri = initialUri;
+    for (var hop = 0; hop < 6; hop++) {
+      final req = await client.openUrl(method, currentUri);
+      req.followRedirects = false;
+
+      if (currentUri.host == originHost) {
+        req.headers.set(HttpHeaders.authorizationHeader, authHeader);
+      }
+      if (rangeHeader != null) {
+        req.headers.set(HttpHeaders.rangeHeader, rangeHeader);
+      }
+      if (ifRangeHeader != null) {
+        req.headers.set(HttpHeaders.ifRangeHeader, ifRangeHeader);
+      }
+
+      final resp = await req.close();
+      final isRedirect = resp.statusCode == 301 ||
+          resp.statusCode == 302 ||
+          resp.statusCode == 303 ||
+          resp.statusCode == 307 ||
+          resp.statusCode == 308;
+
+      if (!isRedirect) {
+        if (hop > 0) {
+          session.cachedDirectUri = currentUri;
+          session.cachedAt = DateTime.now();
+        }
+        return resp;
+      }
+
+      final location = resp.headers.value(HttpHeaders.locationHeader);
+      await resp.drain<void>();
+      if (location == null || location.isEmpty) {
+        throw HttpException('Redirect without Location header', uri: currentUri);
+      }
+      currentUri = currentUri.resolve(location);
+    }
+    throw HttpException('Too many redirects', uri: initialUri);
+  }
+
+  Future<void> _serveSubtitle(
+    HttpRequest request,
+    _ProxySession session,
+    String fileName,
+  ) async {
+    final indexStr = fileName.split('.').first;
+    final index = int.tryParse(indexStr);
+    if (index == null ||
+        index < 0 ||
+        index >= session.media.subtitles.length) {
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+
+    final sub = session.media.subtitles[index];
+    final davClient = WebDavClient(
+      source: session.source,
+      password: session.password,
+    );
+    try {
+      final raw = await davClient.fetchTextFile(sub.remotePath);
+      final vtt = SubtitleConverter.toWebVtt(raw, sub.extension);
+      final bytes = utf8.encode(vtt);
+      request.response.statusCode = HttpStatus.ok;
+      request.response.headers
+          .set(HttpHeaders.contentTypeHeader, 'text/vtt; charset=utf-8');
+      request.response.contentLength = bytes.length;
+      request.response.add(bytes);
+      await request.response.close();
+    } finally {
+      davClient.close();
+    }
+  }
+
+  /// Serves HLS playlist/segments produced by native or FFmpeg remux worker.
+  Future<void> _serveHlsSegment(
+    HttpRequest request,
+    _ProxySession session,
+    String relativeFile,
+  ) async {
+    if (session.hlsOutputDir == null) {
+      final tempDir = await getTemporaryDirectory();
+      final outDir = p.join(tempDir.path, 'lumina_hls', session.token);
+      await Directory(outDir).create(recursive: true);
+      session.hlsOutputDir = outDir;
+
+      final davClient = WebDavClient(
+        source: session.source,
+        password: session.password,
+      );
+      final sourceUrl = davClient.buildUri(session.media.remotePath).toString();
+      final authHeader = davClient.basicAuthHeader;
+      davClient.close();
+
+      // Trigger native/FFmpeg remux task if implemented on platform side.
+      try {
+        await _transcodeChannel.invokeMethod('startHlsRemux', {
+          'token': session.token,
+          'sourceUrl': sourceUrl,
+          'authHeader': authHeader,
+          'outputDir': outDir,
+        });
+      } catch (_) {
+        // Fallback: generate a single-variant master playlist pointing to direct stream
+        final lanIp = await getLocalLanIp();
+        final safeName = Uri.encodeComponent(session.media.fileName);
+        final fallbackM3u8 = '''#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:10
+#EXTINF:10.0,
+http://$lanIp:$_port/stream/${session.token}/$safeName
+#EXT-X-ENDLIST
+''';
+        await File(p.join(outDir, 'index.m3u8')).writeAsString(fallbackM3u8);
+      }
+    }
+
+    final file = File(p.join(session.hlsOutputDir!, relativeFile));
+    if (!await file.exists()) {
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+
+    final ext = p.extension(relativeFile).replaceFirst('.', '');
+    request.response.statusCode = HttpStatus.ok;
+    request.response.headers.set(
+      HttpHeaders.contentTypeHeader,
+      AppConstants.mimeTypeForExt(ext),
+    );
+    await file.openRead().pipe(request.response);
+  }
+
+  void _applyCorsHeaders(HttpResponse response) {
+    response.headers.set('Access-Control-Allow-Origin', '*');
+    response.headers.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    response.headers.set(
+      'Access-Control-Allow-Headers',
+      'Range, Content-Type, Origin, Accept',
+    );
+  }
+}

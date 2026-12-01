@@ -1,0 +1,120 @@
+name: Build LuminaCast (APK & iOS IPA)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Run Unit Tests & Analyze
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze & Run tests
+        run: |
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+          flutter test
+
+  build-android:
+    name: Build Android APK
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Bootstrap Android platform shell
+        run: bash scripts/bootstrap_platforms.sh
+
+      - name: Get Flutter packages
+        run: flutter pub get
+
+      - name: Build Release APK
+        run: flutter build apk --release --split-per-abi
+
+      - name: Build Universal Release APK
+        run: flutter build apk --release
+
+      - name: Upload Android APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuminaCast-Android-APK
+          path: |
+            build/app/outputs/flutter-apk/app-release.apk
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+
+  build-ios:
+    name: Build iOS Package (Unsigned IPA)
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Bootstrap iOS platform shell
+        run: bash scripts/bootstrap_platforms.sh
+
+      - name: Get Flutter packages
+        run: flutter pub get
+
+      - name: Generate Podfile via Flutter config
+        run: flutter build ios --config-only --release --no-codesign || true
+
+      - name: Ensure Podfile targets iOS 13.0+
+        run: |
+          if [ -f ios/Podfile ]; then
+            sed -i.bak "s/# platform :ios, '12.0'/platform :ios, '13.0'/g" ios/Podfile
+            sed -i.bak "s/# platform :ios, '13.0'/platform :ios, '13.0'/g" ios/Podfile
+            sed -i.bak "s/platform :ios, '12.0'/platform :ios, '13.0'/g" ios/Podfile
+            rm -f ios/Podfile.bak
+          fi
+
+      - name: Patch Runner.xcodeproj with Swift Cast handlers
+        run: |
+          if ! ruby -e "require 'xcodeproj'" 2>/dev/null; then
+            gem install xcodeproj --no-document || sudo gem install xcodeproj --no-document
+          fi
+          ruby scripts/patch_ios_xcodeproj.rb
+
+      - name: Install CocoaPods
+        working-directory: ios
+        run: pod install --repo-update
+
+      - name: Build iOS Release (No Codesign)
+        run: flutter build ios --release --no-codesign
+
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -r build/ios/iphoneos/Runner.app build/ipa/Payload/
+          cd build/ipa
+          zip -r -q ../LuminaCast-unsigned.ipa Payload
+
+      - name: Upload iOS IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuminaCast-iOS-IPA
+          path: build/LuminaCast-unsigned.ipa
