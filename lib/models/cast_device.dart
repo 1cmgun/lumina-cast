@@ -65,6 +65,8 @@ class CastSessionState {
     this.volume = 50,
     this.streamMode = CastStreamMode.auto,
     this.activeStreamUrl,
+    this.mediaMimeType,
+    this.subtitleUrl,
     this.errorMessage,
   });
 
@@ -78,6 +80,8 @@ class CastSessionState {
   final int volume;
   final CastStreamMode streamMode;
   final String? activeStreamUrl;
+  final String? mediaMimeType;
+  final String? subtitleUrl;
   final String? errorMessage;
 
   bool get isActive =>
@@ -97,6 +101,8 @@ class CastSessionState {
     int? volume,
     CastStreamMode? streamMode,
     String? activeStreamUrl,
+    String? mediaMimeType,
+    String? subtitleUrl,
     String? errorMessage,
     bool clearError = false,
   }) {
@@ -111,6 +117,8 @@ class CastSessionState {
       volume: volume ?? this.volume,
       streamMode: streamMode ?? this.streamMode,
       activeStreamUrl: activeStreamUrl ?? this.activeStreamUrl,
+      mediaMimeType: mediaMimeType ?? this.mediaMimeType,
+      subtitleUrl: subtitleUrl ?? this.subtitleUrl,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
     );
   }

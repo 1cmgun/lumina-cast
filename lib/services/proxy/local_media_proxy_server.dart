@@ -38,6 +38,13 @@ class RegisteredCastMedia {
   final String mimeType;
 }
 
+class _ByteRange {
+  const _ByteRange(this.start, this.end);
+
+  final int start;
+  final int? end;
+}
+
 class _ProxySession {
   _ProxySession({
     required this.token,
@@ -259,44 +266,128 @@ class LocalMediaProxyServer {
           ? session.cachedDirectUri!
           : originUri;
 
+      final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
       final upstreamResp = await _sendWithSafeRedirect(
         client: client,
         method: request.method == 'HEAD' ? 'HEAD' : 'GET',
         initialUri: targetUri,
         originHost: originUri.host,
         authHeader: authHeader,
-        rangeHeader: request.headers.value(HttpHeaders.rangeHeader),
+        rangeHeader: rangeHeader,
         ifRangeHeader: request.headers.value(HttpHeaders.ifRangeHeader),
         session: session,
       );
 
-      request.response.statusCode = upstreamResp.statusCode;
-
+      final response = request.response;
       final contentType =
           AppConstants.mimeTypeForExt(session.media.extension);
-      request.response.headers.set(HttpHeaders.contentTypeHeader, contentType);
-      request.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+      response.headers.set(HttpHeaders.contentTypeHeader, contentType);
+      response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
 
-      final contentRange =
+      final requestedRange = _parseByteRange(rangeHeader);
+      final upstreamRange =
           upstreamResp.headers.value(HttpHeaders.contentRangeHeader);
-      if (contentRange != null) {
-        request.response.headers
-            .set(HttpHeaders.contentRangeHeader, contentRange);
-      }
+      final total = upstreamResp.contentLength;
 
-      if (upstreamResp.contentLength >= 0) {
-        request.response.contentLength = upstreamResp.contentLength;
-      }
-
-      if (request.method == 'HEAD') {
-        await upstreamResp.drain<void>();
-        await request.response.close();
+      // 上游本身支持 Range，直接透传 206。
+      if (upstreamResp.statusCode == HttpStatus.partialContent) {
+        response.statusCode = HttpStatus.partialContent;
+        if (upstreamRange != null) {
+          response.headers.set(HttpHeaders.contentRangeHeader, upstreamRange);
+        }
+        if (total >= 0) response.contentLength = total;
+        if (request.method == 'HEAD') {
+          await upstreamResp.drain<void>();
+          await response.close();
+        } else {
+          await upstreamResp.pipe(response);
+        }
         return;
       }
 
-      await upstreamResp.pipe(request.response);
+      // 上游忽略了 Range 而返回整段 200：代理必须自己切片。
+      // 否则电视端 seek 后会从第 0 字节开始收数据，画面原地不动。
+      if (upstreamResp.statusCode == HttpStatus.ok &&
+          requestedRange != null &&
+          requestedRange.start > 0 &&
+          total > 0) {
+        final start = requestedRange.start.clamp(0, total - 1).toInt();
+        final end = (requestedRange.end ?? total - 1)
+            .clamp(start, total - 1)
+            .toInt();
+        final length = end - start + 1;
+
+        response.statusCode = HttpStatus.partialContent;
+        response.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes $start-$end/$total',
+        );
+        response.contentLength = length;
+
+        if (request.method == 'HEAD') {
+          await upstreamResp.drain<void>();
+          await response.close();
+        } else {
+          await response.addStream(_sliceStream(upstreamResp, start, length));
+          await response.close();
+        }
+        return;
+      }
+
+      response.statusCode = upstreamResp.statusCode;
+      if (upstreamRange != null) {
+        response.headers.set(HttpHeaders.contentRangeHeader, upstreamRange);
+      }
+      if (total >= 0) response.contentLength = total;
+
+      if (request.method == 'HEAD') {
+        await upstreamResp.drain<void>();
+        await response.close();
+      } else {
+        await upstreamResp.pipe(response);
+      }
     } finally {
       client.close();
+    }
+  }
+
+  _ByteRange? _parseByteRange(String? header) {
+    if (header == null || header.isEmpty) return null;
+    final match = RegExp(r'bytes\s*=\s*(\d+)\s*-\s*(\d*)', caseSensitive: false)
+        .firstMatch(header);
+    if (match == null) return null;
+    final start = int.tryParse(match.group(1) ?? '');
+    if (start == null) return null;
+    final end = int.tryParse(match.group(2) ?? '');
+    return _ByteRange(start, end);
+  }
+
+  /// 丢弃前 [skip] 字节，只转发 [take] 字节，用于在上游不支持 Range 时
+  /// 由代理补齐 206 语义。
+  Stream<List<int>> _sliceStream(
+    Stream<List<int>> source,
+    int skip,
+    int take,
+  ) async* {
+    var skipped = 0;
+    var sent = 0;
+    await for (final chunk in source) {
+      var data = chunk;
+      if (skipped < skip) {
+        final need = skip - skipped;
+        if (data.length <= need) {
+          skipped += data.length;
+          continue;
+        }
+        data = data.sublist(need);
+        skipped = skip;
+      }
+      final remain = take - sent;
+      if (remain <= 0) break;
+      if (data.length > remain) data = data.sublist(0, remain);
+      sent += data.length;
+      yield data;
+      if (sent >= take) break;
     }
   }
 

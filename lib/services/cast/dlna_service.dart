@@ -658,6 +658,30 @@ class DlnaSoapClient {
     );
   }
 
+  /// 部分渲染器 GetPositionInfo 的 TrackDuration 恒为 00:00:00，
+  /// 但 GetMediaInfo 的 MediaDuration 是正确的，用它在时长缺失时兜底。
+  Future<Duration> getMediaDuration(String controlUrl) async {
+    const body = '''
+<u:GetMediaInfo xmlns:u="$_avTransportUrn">
+  <InstanceID>0</InstanceID>
+</u:GetMediaInfo>''';
+    final respXml = await _sendSoapAction(
+      controlUrl: controlUrl,
+      serviceUrn: _avTransportUrn,
+      action: 'GetMediaInfo',
+      bodyXml: body,
+    );
+    final doc = XmlDocument.parse(respXml);
+    final raw = doc.descendants
+            .whereType<XmlElement>()
+            .where((e) => e.name.local == 'MediaDuration')
+            .firstOrNull
+            ?.innerText
+            .trim() ??
+        '00:00:00';
+    return _parseDuration(raw);
+  }
+
   Future<String> getTransportState(String controlUrl) async {
     const body = '''
 <u:GetTransportInfo xmlns:u="$_avTransportUrn">

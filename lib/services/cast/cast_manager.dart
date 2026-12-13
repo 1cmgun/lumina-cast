@@ -150,6 +150,7 @@ class CastManager extends Notifier<CastSessionState> {
             } catch (_) {}
           }
           _startDlnaPolling(device, item.id);
+          _probeDuration(device, item);
           break;
 
         case CastProtocol.airplay:
@@ -178,6 +179,8 @@ class CastManager extends Notifier<CastSessionState> {
       state = state.copyWith(
         status: CastStatus.playing,
         activeStreamUrl: targetUrl,
+        mediaMimeType: registered.mimeType,
+        subtitleUrl: subtitleUrl,
         position: resumePos,
         // 先用本地已知时长填充，电视端 GetPositionInfo 返回时长前也能拖动进度条。
         duration: item.durationMs > 0
@@ -251,7 +254,16 @@ class CastManager extends Notifier<CastSessionState> {
           if (controlUrl == null) {
             throw StateError('该设备未提供播放控制地址');
           }
-          await _dlna.seek(controlUrl, target);
+          try {
+            await _dlna.seek(controlUrl, target);
+          } catch (_) {
+            // 部分渲染器在 PLAYING 状态下拒绝 REL_TIME，先暂停再跳转后恢复。
+            await _dlna.pause(controlUrl);
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+            await _dlna.seek(controlUrl, target);
+            if (wasPlaying) await _dlna.play(controlUrl);
+          }
+          _verifySeek(device, target, wasPlaying);
           if (wasPlaying) _resumeIfPaused(controlUrl);
           break;
         case CastProtocol.airplay:
@@ -269,6 +281,79 @@ class CastManager extends Notifier<CastSessionState> {
         if (_seekSeq == seq) _isSeeking = false;
       });
     }
+  }
+
+  /// 有的渲染器对 Seek 回 200 却根本没跳转。这里回读真实位置校验一次，
+  /// 偏差过大就改用「暂停 → 跳转 → 播放」重试；仍不生效则重建播放会话。
+  void _verifySeek(CastDevice device, Duration target, bool wasPlaying) {
+    final controlUrl = device.avTransportControlUrl;
+    if (controlUrl == null) return;
+
+    Future<void>.delayed(const Duration(milliseconds: 1600), () async {
+      try {
+        final info = await _dlna.getPositionInfo(controlUrl);
+        if ((info.position - target).inSeconds.abs() <= 20) return;
+
+        await _dlna.pause(controlUrl);
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        await _dlna.seek(controlUrl, target);
+        if (wasPlaying) await _dlna.play(controlUrl);
+
+        await Future<void>.delayed(const Duration(milliseconds: 1500));
+        final retry = await _dlna.getPositionInfo(controlUrl);
+        if ((retry.position - target).inSeconds.abs() <= 20) return;
+
+        // 接收端忽略了 Seek：断开重投，从目标位置重新起播。
+        final rebuilt = await _rebuildSession(device, target);
+        if (!rebuilt) {
+          state = state.copyWith(
+            errorMessage: '该设备未响应跳转请求，可能不支持 DLNA 进度控制',
+          );
+        }
+      } catch (_) {}
+    });
+  }
+
+  /// 通过 Stop → SetAVTransportURI → Play → Seek 重建播放会话。
+  /// 部分接收端（如电视盒子上的 AirPin）只在全新会话里接受跳转。
+  Future<bool> _rebuildSession(CastDevice device, Duration target) async {
+    final controlUrl = device.avTransportControlUrl;
+    final url = state.activeStreamUrl;
+    final title = state.mediaTitle;
+    if (controlUrl == null || url == null || title == null) return false;
+
+    final seq = ++_seekSeq;
+    _isSeeking = true;
+    state = state.copyWith(status: CastStatus.connecting, clearError: true);
+    try {
+      await _dlna.stop(controlUrl);
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      await _dlna.setAVTransportURI(
+        controlUrl: controlUrl,
+        mediaUrl: url,
+        title: title,
+        mimeType: state.mediaMimeType ?? 'video/mp4',
+        subtitleUrl: state.subtitleUrl,
+      );
+      await _dlna.play(controlUrl);
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+      try {
+        await _dlna.seek(controlUrl, target);
+      } catch (_) {}
+
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      final info = await _dlna.getPositionInfo(controlUrl);
+      if ((info.position - target).inSeconds.abs() <= 30) {
+        state = state.copyWith(position: target, status: CastStatus.playing);
+        return true;
+      }
+      state = state.copyWith(status: CastStatus.playing);
+    } catch (_) {
+      state = state.copyWith(status: CastStatus.playing);
+    } finally {
+      if (_seekSeq == seq) _isSeeking = false;
+    }
+    return false;
   }
 
   /// 部分电视/投屏器收到 seek 后会停在暂停状态，这里兜底恢复播放。
@@ -342,6 +427,29 @@ class CastManager extends Notifier<CastSessionState> {
     state = const CastSessionState();
   }
 
+  /// 主动补全总时长：本地数据库没记录、渲染器又不报 TrackDuration 时，
+  /// 用 GetMediaInfo 的 MediaDuration 兜底，保证进度条可拖动。
+  void _probeDuration(CastDevice device, MediaItem item) {
+    Future<void>.delayed(const Duration(seconds: 3), () async {
+      if (state.activeDevice?.id != device.id) return;
+      if (state.duration > Duration.zero) return;
+      final controlUrl = device.avTransportControlUrl;
+      if (controlUrl == null) return;
+      try {
+        final probed = await _dlna.getMediaDuration(controlUrl);
+        if (probed > Duration.zero && state.activeDevice?.id == device.id) {
+          state = state.copyWith(duration: probed);
+          return;
+        }
+      } catch (_) {}
+      if (item.durationMs > 0 && state.activeDevice?.id == device.id) {
+        state = state.copyWith(
+          duration: Duration(milliseconds: item.durationMs),
+        );
+      }
+    });
+  }
+
   void _startDlnaPolling(CastDevice device, String mediaId) {
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
@@ -365,7 +473,11 @@ class CastManager extends Notifier<CastSessionState> {
 
         state = state.copyWith(
           position: posInfo.position,
-          duration: posInfo.duration,
+          // 渲染器常把 TrackDuration 报成 00:00:00，不能让它把已知时长清零，
+          // 否则手机端进度条会变成禁用状态。
+          duration: posInfo.duration > Duration.zero
+              ? posInfo.duration
+              : state.duration,
           status: nextStatus,
         );
 

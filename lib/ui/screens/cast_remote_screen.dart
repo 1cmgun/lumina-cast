@@ -168,7 +168,7 @@ class _CastRemoteScreenState extends ConsumerState<CastRemoteScreen> {
                 const Padding(
                   padding: EdgeInsets.only(top: 6),
                   child: Text(
-                    '电视端尚未上报影片时长，暂时无法拖动进度',
+                    '电视端尚未上报影片时长，可先用下方 ±30 秒按钮调整',
                     style: TextStyle(
                       fontSize: 11,
                       color: AppTheme.textSecondary,
@@ -211,19 +211,16 @@ class _CastRemoteScreenState extends ConsumerState<CastRemoteScreen> {
                   IconButton(
                     iconSize: 34,
                     icon: const Icon(Icons.forward_30_rounded),
-                    onPressed: canSeek
-                        ? () {
-                            final target =
-                                shownPosition + const Duration(seconds: 30);
-                            commitSeek(
-                              (target > state.duration
-                                      ? state.duration
-                                      : target)
-                                  .inMilliseconds
-                                  .toDouble(),
-                            );
-                          }
-                        : null,
+                    onPressed: () {
+                      final target = shownPosition + const Duration(seconds: 30);
+                      commitSeek(
+                        (canSeek && target > state.duration
+                                ? state.duration
+                                : target)
+                            .inMilliseconds
+                            .toDouble(),
+                      );
+                    },
                   ),
                 ],
               ),

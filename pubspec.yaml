@@ -1,7 +1,7 @@
 name: lumina_cast
 description: A cross-platform Infuse-like WebDAV media library and multi-protocol casting player (DLNA, AirPlay, Chromecast).
 publish_to: "none"
-version: 1.0.2+3
+version: 1.0.4+5
 
 environment:
   sdk: ">=3.4.0 <4.0.0"
