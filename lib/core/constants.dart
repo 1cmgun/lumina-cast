@@ -29,6 +29,9 @@ class AppConstants {
     'sub',
   };
 
+  /// Kodi / Infuse style metadata sidecar.
+  static const String nfoExtension = 'nfo';
+
   /// TV / Cast devices typically handle these containers directly via HTTP proxy.
   static const Set<String> directPlayExtensions = {
     'mp4',

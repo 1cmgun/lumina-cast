@@ -111,6 +111,7 @@ class WebDavClient {
 
       final videos = <WebDavEntry>[];
       final subtitles = <WebDavEntry>[];
+      final nfoFiles = <WebDavEntry>[];
 
       for (final entry in entries) {
         if (entry.isDirectory) {
@@ -121,13 +122,21 @@ class WebDavClient {
             videos.add(entry);
           } else if (AppConstants.subtitleExtensions.contains(ext)) {
             subtitles.add(entry);
+          } else if (ext == AppConstants.nfoExtension) {
+            nfoFiles.add(entry);
           }
         }
       }
 
       for (final video in videos) {
         final matchedSubs = _matchSubtitlesForVideo(video, subtitles);
-        results.add(DiscoveredVideoFile(video: video, subtitles: matchedSubs));
+        results.add(
+          DiscoveredVideoFile(
+            video: video,
+            subtitles: matchedSubs,
+            nfoPath: _matchNfoForVideo(video, nfoFiles),
+          ),
+        );
       }
     }
 
@@ -171,6 +180,25 @@ class WebDavClient {
       }
     }
     return matched;
+  }
+
+  String? _matchNfoForVideo(WebDavEntry video, List<WebDavEntry> nfoFiles) {
+    if (nfoFiles.isEmpty) return null;
+    final dotIdx = video.name.lastIndexOf('.');
+    final baseName =
+        (dotIdx == -1 ? video.name : video.name.substring(0, dotIdx))
+            .toLowerCase();
+
+    // Exact sidecar first (`Movie.2023.nfo`), then a folder-level `movie.nfo`.
+    for (final nfo in nfoFiles) {
+      final lower = nfo.name.toLowerCase();
+      if (lower == '$baseName.nfo') return nfo.path;
+    }
+    for (final nfo in nfoFiles) {
+      final lower = nfo.name.toLowerCase();
+      if (lower == 'movie.nfo' || lower == 'tvshow.nfo') return nfo.path;
+    }
+    return null;
   }
 
   String _guessSubtitleLang(String name) {
@@ -290,8 +318,12 @@ class DiscoveredVideoFile {
   const DiscoveredVideoFile({
     required this.video,
     required this.subtitles,
+    this.nfoPath,
   });
 
   final WebDavEntry video;
   final List<SubtitleTrackInfo> subtitles;
+
+  /// Remote path of a sibling `.nfo` file, when the library ships one.
+  final String? nfoPath;
 }

@@ -4,6 +4,7 @@ import 'package:lumina_cast/models/media_item.dart';
 import 'package:lumina_cast/services/cast/dlna_service.dart';
 import 'package:lumina_cast/services/proxy/subtitle_converter.dart';
 import 'package:lumina_cast/services/scraper/media_name_parser.dart';
+import 'package:lumina_cast/services/scraper/tmdb_service.dart';
 
 void main() {
   group('MediaNameParser', () {
@@ -35,6 +36,149 @@ void main() {
       expect(res.queryTitle, '三体');
       expect(res.seasonNumber, 1);
       expect(res.episodeNumber, 8);
+    });
+
+    test('parses double episode files', () {
+      final res = MediaNameParser.parse('The.Bear.S01E01E02.1080p.mkv');
+      expect(res.mediaType, MediaType.tvEpisode);
+      expect(res.queryTitle, 'The Bear');
+      expect(res.seasonNumber, 1);
+      expect(res.episodeNumber, 1);
+      expect(res.episodeEndNumber, 2);
+    });
+
+    test('parses NxNN form', () {
+      final res = MediaNameParser.parse('Friends.3x14.DVDRip.avi');
+      expect(res.mediaType, MediaType.tvEpisode);
+      expect(res.seasonNumber, 3);
+      expect(res.episodeNumber, 14);
+    });
+
+    test('parses Season/Episode wording', () {
+      final res = MediaNameParser.parse('The Wire Season 4 Episode 9.mkv');
+      expect(res.mediaType, MediaType.tvEpisode);
+      expect(res.queryTitle, 'The Wire');
+      expect(res.seasonNumber, 4);
+      expect(res.episodeNumber, 9);
+    });
+
+    test('parses EP marker', () {
+      final res = MediaNameParser.parse('Some Show EP07 720p.mkv');
+      expect(res.mediaType, MediaType.tvEpisode);
+      expect(res.queryTitle, 'Some Show');
+      expect(res.episodeNumber, 7);
+    });
+
+    test('parses Chinese numerals in season and episode', () {
+      final res = MediaNameParser.parse('庆余年.第二季.第三集.mp4');
+      expect(res.mediaType, MediaType.tvEpisode);
+      expect(res.queryTitle, '庆余年');
+      expect(res.seasonNumber, 2);
+      expect(res.episodeNumber, 3);
+    });
+
+    test('parses anime style numbering with release group prefix', () {
+      final res = MediaNameParser.parse(
+        '[Nekomoe] 进击的巨人 - 05 [1080p].mkv',
+        parentFolderName: '进击的巨人',
+      );
+      expect(res.mediaType, MediaType.tvEpisode);
+      expect(res.queryTitle, '进击的巨人');
+      expect(res.episodeNumber, 5);
+    });
+
+    test('takes season number from parent folder', () {
+      final res = MediaNameParser.parse(
+        '05.mkv',
+        parentFolderName: 'Season 3',
+      );
+      expect(res.mediaType, MediaType.tvEpisode);
+      expect(res.seasonNumber, 3);
+      expect(res.episodeNumber, 5);
+    });
+
+    test('does not treat a movie year as an episode number', () {
+      final res = MediaNameParser.parse('Dune.Part.Two.2024.2160p.mkv');
+      expect(res.mediaType, MediaType.movie);
+      expect(res.year, 2024);
+    });
+
+    test('strips Chinese noise words from the search title', () {
+      final res = MediaNameParser.parse('流浪地球2.国语中字.1080p.mp4');
+      expect(res.mediaType, MediaType.movie);
+      expect(res.queryTitle, '流浪地球2');
+    });
+  });
+
+  group('TitleMatcher', () {
+    test('exact match scores highest', () {
+      final exact = TitleMatcher.score(query: 'The Office', title: 'The Office');
+      final partial =
+          TitleMatcher.score(query: 'The Office', title: 'The Office US');
+      expect(exact, greaterThan(partial));
+      expect(exact, greaterThanOrEqualTo(1.0));
+    });
+
+    test('matching year boosts the score', () {
+      final withYear = TitleMatcher.score(
+        query: 'Dune',
+        title: 'Dune',
+        queryYear: 2021,
+        candidateYear: 2021,
+      );
+      final wrongYear = TitleMatcher.score(
+        query: 'Dune',
+        title: 'Dune',
+        queryYear: 2021,
+        candidateYear: 1984,
+      );
+      expect(withYear, greaterThan(wrongYear));
+    });
+
+    test('handles CJK titles without spaces', () {
+      final score = TitleMatcher.score(
+        query: '流浪地球',
+        title: '流浪地球',
+        queryYear: 2019,
+        candidateYear: 2019,
+      );
+      expect(score, greaterThan(0.9));
+    });
+
+    test('sequel titles stay distinguishable', () {
+      final original = TitleMatcher.similarity('流浪地球', '流浪地球');
+      final sequel = TitleMatcher.similarity('流浪地球', '流浪地球2');
+      expect(original, greaterThan(sequel));
+    });
+  });
+
+  group('NfoMetadata', () {
+    test('reads movie nfo fields', () {
+      final nfo = NfoMetadata.parse(
+        '<movie><title>沙丘</title><year>2021</year>'
+        '<uniqueid type="tmdb">438631</uniqueid></movie>',
+      );
+      expect(nfo, isNotNull);
+      expect(nfo!.title, '沙丘');
+      expect(nfo.year, 2021);
+      expect(nfo.tmdbId, 438631);
+      expect(nfo.kind, isNull);
+    });
+
+    test('reads episode nfo fields', () {
+      final nfo = NfoMetadata.parse(
+        '<episodedetails><title>试播集</title><showtitle>绝命毒师</showtitle>'
+        '<season>1</season><episode>1</episode></episodedetails>',
+      );
+      expect(nfo, isNotNull);
+      expect(nfo!.searchTitle, '绝命毒师');
+      expect(nfo.season, 1);
+      expect(nfo.episode, 1);
+      expect(nfo.kind, 'tv');
+    });
+
+    test('returns null for broken nfo', () {
+      expect(NfoMetadata.parse('<movie><title>未闭合'), isNull);
     });
   });
 

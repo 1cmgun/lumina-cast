@@ -45,14 +45,29 @@ class MediaItem {
     this.mediaType = MediaType.unknown,
     this.title,
     this.seriesName,
+    this.originalTitle,
     this.year,
     this.seasonNumber,
     this.episodeNumber,
+    this.episodeEndNumber,
     this.tmdbId,
+    this.tmdbKind,
     this.overview,
+    this.tagline,
     this.posterUrl,
     this.backdropUrl,
+    this.episodeStillUrl,
+    this.seasonPosterUrl,
     this.rating,
+    this.genres = const [],
+    this.castNames = const [],
+    this.country,
+    this.runtimeMinutes,
+    this.totalEpisodes,
+    this.airStatus,
+    this.matchConfidence,
+    this.matchLocked = false,
+    this.scraped = false,
     this.subtitles = const [],
     this.positionMs = 0,
     this.durationMs = 0,
@@ -69,14 +84,41 @@ class MediaItem {
   final MediaType mediaType;
   final String? title;
   final String? seriesName;
+  final String? originalTitle;
   final int? year;
   final int? seasonNumber;
   final int? episodeNumber;
+  final int? episodeEndNumber;
+
+  /// TMDB identifier of the matched movie or show.
   final int? tmdbId;
+
+  /// 'movie' or 'tv' — needed to call the right detail endpoint later.
+  final String? tmdbKind;
+
   final String? overview;
+  final String? tagline;
   final String? posterUrl;
   final String? backdropUrl;
+  final String? episodeStillUrl;
+  final String? seasonPosterUrl;
   final double? rating;
+  final List<String> genres;
+  final List<String> castNames;
+  final String? country;
+  final int? runtimeMinutes;
+  final int? totalEpisodes;
+  final String? airStatus;
+
+  /// 0..1 confidence of the automatic match, null when never scraped.
+  final double? matchConfidence;
+
+  /// True when the user picked the match manually; rescans must not overwrite it.
+  final bool matchLocked;
+
+  /// True when metadata came from TMDB (or an NFO) rather than the filename.
+  final bool scraped;
+
   final List<SubtitleTrackInfo> subtitles;
   final int positionMs;
   final int durationMs;
@@ -93,23 +135,80 @@ class MediaItem {
     return (title != null && title!.isNotEmpty) ? title! : fileName;
   }
 
+  String get shortTitle {
+    if (title != null && title!.isNotEmpty) return title!;
+    return fileName;
+  }
+
+  String get episodeCode {
+    if (mediaType != MediaType.tvEpisode) return '';
+    final s = (seasonNumber ?? 1).toString().padLeft(2, '0');
+    final e = (episodeNumber ?? 1).toString().padLeft(2, '0');
+    if (episodeEndNumber != null && episodeEndNumber! > (episodeNumber ?? 1)) {
+      return 'S${s}E$e-E${episodeEndNumber!.toString().padLeft(2, '0')}';
+    }
+    return 'S${s}E$e';
+  }
+
   double get watchProgress {
     if (durationMs <= 0) return 0;
     return (positionMs / durationMs).clamp(0.0, 1.0);
+  }
+
+  /// Groups episodes of the same show into one card even when a single episode
+  /// failed to match, by falling back to TMDB id and then to the series name.
+  String get seriesKey {
+    if (mediaType != MediaType.tvEpisode) return id;
+    if (tmdbKind == 'tv' && tmdbId != null) return 'tv:$tmdbId';
+    final name = (seriesName ?? title ?? fileName).toLowerCase().trim();
+    return 'name:$name';
+  }
+
+  /// Groups different encodes of the same movie (1080p / 4K / remux) into a
+  /// single library entry.
+  String get versionKey {
+    if (mediaType == MediaType.tvEpisode) return seriesKey;
+    if (tmdbKind == 'movie' && tmdbId != null) return 'movie:$tmdbId';
+    final name = (title ?? fileName).toLowerCase().trim();
+    return 'movie:$name:${year ?? ''}';
+  }
+
+  String get qualityLabel {
+    final lower = fileName.toLowerCase();
+    if (lower.contains('2160p') || lower.contains('4k')) return '4K';
+    if (lower.contains('1080p')) return '1080p';
+    if (lower.contains('720p')) return '720p';
+    if (lower.contains('remux')) return 'REMUX';
+    return extension.toUpperCase();
   }
 
   MediaItem copyWith({
     MediaType? mediaType,
     String? title,
     String? seriesName,
+    String? originalTitle,
     int? year,
     int? seasonNumber,
     int? episodeNumber,
+    int? episodeEndNumber,
     int? tmdbId,
+    String? tmdbKind,
     String? overview,
+    String? tagline,
     String? posterUrl,
     String? backdropUrl,
+    String? episodeStillUrl,
+    String? seasonPosterUrl,
     double? rating,
+    List<String>? genres,
+    List<String>? castNames,
+    String? country,
+    int? runtimeMinutes,
+    int? totalEpisodes,
+    String? airStatus,
+    double? matchConfidence,
+    bool? matchLocked,
+    bool? scraped,
     List<SubtitleTrackInfo>? subtitles,
     int? positionMs,
     int? durationMs,
@@ -126,14 +225,29 @@ class MediaItem {
       mediaType: mediaType ?? this.mediaType,
       title: title ?? this.title,
       seriesName: seriesName ?? this.seriesName,
+      originalTitle: originalTitle ?? this.originalTitle,
       year: year ?? this.year,
       seasonNumber: seasonNumber ?? this.seasonNumber,
       episodeNumber: episodeNumber ?? this.episodeNumber,
+      episodeEndNumber: episodeEndNumber ?? this.episodeEndNumber,
       tmdbId: tmdbId ?? this.tmdbId,
+      tmdbKind: tmdbKind ?? this.tmdbKind,
       overview: overview ?? this.overview,
+      tagline: tagline ?? this.tagline,
       posterUrl: posterUrl ?? this.posterUrl,
       backdropUrl: backdropUrl ?? this.backdropUrl,
+      episodeStillUrl: episodeStillUrl ?? this.episodeStillUrl,
+      seasonPosterUrl: seasonPosterUrl ?? this.seasonPosterUrl,
       rating: rating ?? this.rating,
+      genres: genres ?? this.genres,
+      castNames: castNames ?? this.castNames,
+      country: country ?? this.country,
+      runtimeMinutes: runtimeMinutes ?? this.runtimeMinutes,
+      totalEpisodes: totalEpisodes ?? this.totalEpisodes,
+      airStatus: airStatus ?? this.airStatus,
+      matchConfidence: matchConfidence ?? this.matchConfidence,
+      matchLocked: matchLocked ?? this.matchLocked,
+      scraped: scraped ?? this.scraped,
       subtitles: subtitles ?? this.subtitles,
       positionMs: positionMs ?? this.positionMs,
       durationMs: durationMs ?? this.durationMs,

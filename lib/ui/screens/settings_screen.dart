@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../app/theme.dart';
 import '../../providers/library_provider.dart';
 import '../../services/proxy/local_media_proxy_server.dart';
+import '../../services/scraper/tmdb_service.dart';
 import '../../services/storage/database_service.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
@@ -16,6 +17,7 @@ class SettingsScreen extends ConsumerStatefulWidget {
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   final _tmdbController = TextEditingController();
   String _lanIp = '...';
+  bool _validating = false;
 
   @override
   void initState() {
@@ -135,7 +137,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                               allowInsecureTls: allowInsecure,
                             );
                         if (ctx.mounted) Navigator.pop(ctx);
-                        await ref.read(sourcesProvider.notifier).syncSource(src);
+                        final report = await ref
+                            .read(sourcesProvider.notifier)
+                            .syncSource(src);
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(report.summary)),
+                          );
+                        }
                       } catch (e) {
                         setDialogState(() {
                           saving = false;
@@ -212,11 +221,31 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          IconButton(
+                          PopupMenuButton<String>(
+                            tooltip: '扫描选项',
                             icon: const Icon(Icons.sync_rounded),
-                            tooltip: '扫描刮削',
-                            onPressed: () =>
-                                ref.read(sourcesProvider.notifier).syncSource(s),
+                            onSelected: (value) async {
+                              final report = await ref
+                                  .read(sourcesProvider.notifier)
+                                  .syncSource(
+                                    s,
+                                    forceRefresh: value == 'force',
+                                  );
+                              if (!mounted) return;
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text(report.summary)),
+                              );
+                            },
+                            itemBuilder: (context) => const [
+                              PopupMenuItem(
+                                value: 'incremental',
+                                child: Text('增量扫描（跳过已匹配）'),
+                              ),
+                              PopupMenuItem(
+                                value: 'force',
+                                child: Text('强制重新刮削全部'),
+                              ),
+                            ],
                           ),
                           IconButton(
                             icon: const Icon(
@@ -253,22 +282,49 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
           const SizedBox(height: 10),
-          Align(
-            alignment: Alignment.centerRight,
-            child: FilledButton(
-              onPressed: () async {
-                await ref
-                    .read(databaseServiceProvider)
-                    .saveTmdbApiKey(_tmdbController.text);
-                if (context.mounted) {
+          Row(
+            children: [
+              FilledButton(
+                onPressed: _validating
+                    ? null
+                    : () async {
+                        setState(() => _validating = true);
+                        final key = _tmdbController.text.trim();
+                        final tmdb = ref.read(tmdbServiceProvider);
+                        final ok = await tmdb.validateKey(key);
+                        if (ok) {
+                          await ref
+                              .read(databaseServiceProvider)
+                              .saveTmdbApiKey(key);
+                          tmdb.invalidateKey();
+                        }
+                        if (!mounted) return;
+                        setState(() => _validating = false);
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              ok ? 'Key 有效，已安全保存' : 'Key 无效，请检查后重试',
+                            ),
+                          ),
+                        );
+                      },
+                child: Text(_validating ? '验证中...' : '保存并验证 Key'),
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton(
+                onPressed: () async {
+                  await ref.read(databaseServiceProvider).clearScrapeCache();
+                  if (!mounted) return;
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('TMDB API Key 已安全保存')),
+                    const SnackBar(content: Text('刮削缓存已清空，下次扫描会重新请求')),
                   );
-                }
-              },
-              child: const Text('保存 API Key'),
-            ),
+                },
+                child: const Text('清空刮削缓存'),
+              ),
+            ],
           ),
+          const SizedBox(height: 14),
+          _LastScanReportCard(),
           const SizedBox(height: 24),
           Container(
             padding: const EdgeInsets.all(16),
@@ -300,6 +356,90 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ],
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Shows the outcome of the last scan so failures are never silent.
+class _LastScanReportCard extends ConsumerWidget {
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final report = ref.watch(syncReportProvider);
+    if (report == null) {
+      return const SizedBox.shrink();
+    }
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppTheme.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppTheme.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '上次扫描结果',
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+              color: AppTheme.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            report.summary,
+            style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+          ),
+          if (report.apiKeyMissing) ...[
+            const SizedBox(height: 6),
+            const Text(
+              '未配置 TMDB API Key，本次只扫描了文件、没有刮削海报。',
+              style: TextStyle(fontSize: 12, color: Colors.redAccent),
+            ),
+          ],
+          if (report.failures.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            ExpansionTile(
+              tilePadding: EdgeInsets.zero,
+              childrenPadding: EdgeInsets.zero,
+              title: Text(
+                '${report.failures.length} 个文件未匹配（点开查看）',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppTheme.accent,
+                ),
+              ),
+              children: report.failures
+                  .map(
+                    (f) => Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            f.fileName,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppTheme.textPrimary,
+                            ),
+                          ),
+                          Text(
+                            f.reason,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: AppTheme.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ],
         ],
       ),
     );

@@ -6,6 +6,7 @@ import 'package:go_router/go_router.dart';
 import '../../app/theme.dart';
 import '../../models/media_item.dart';
 import '../../providers/library_provider.dart';
+import '../../services/scraper/tmdb_service.dart';
 
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
@@ -16,6 +17,80 @@ class HomeScreen extends ConsumerStatefulWidget {
 
 class _HomeScreenState extends ConsumerState<HomeScreen> {
   String _searchQuery = '';
+  String? _genreFilter;
+
+  Future<void> _runSync() async {
+    final report = await ref.read(sourcesProvider.notifier).syncAllSources();
+    if (!mounted) return;
+    _showReport(report);
+  }
+
+  void _showReport(SyncReport report) {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(report.summary),
+        duration: const Duration(seconds: 6),
+        action: report.failures.isEmpty
+            ? null
+            : SnackBarAction(
+                label: '查看 ${report.failures.length} 条未匹配',
+                onPressed: () => _showFailures(report),
+              ),
+      ),
+    );
+  }
+
+  void _showFailures(SyncReport report) {
+    showDialog<void>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text('未匹配文件'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: ListView.builder(
+              shrinkWrap: true,
+              itemCount: report.failures.length,
+              itemBuilder: (context, index) {
+                final failure = report.failures[index];
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        failure.fileName,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: AppTheme.textPrimary,
+                        ),
+                      ),
+                      Text(
+                        failure.reason,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('知道了'),
+            ),
+          ],
+        );
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -29,11 +104,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           IconButton(
             icon: const Icon(Icons.sync_rounded),
             tooltip: '扫描 WebDAV 媒体库',
-            onPressed: syncStatus != null
-                ? null
-                : () async {
-                    await ref.read(sourcesProvider.notifier).syncAllSources();
-                  },
+            onPressed: syncStatus != null ? null : _runSync,
           ),
         ],
       ),
@@ -90,7 +161,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   );
                 }
 
-                final filtered = _searchQuery.isEmpty
+                final searched = _searchQuery.isEmpty
                     ? items
                     : items.where((item) {
                         final q = _searchQuery.toLowerCase();
@@ -98,28 +169,51 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                             item.fileName.toLowerCase().contains(q);
                       }).toList();
 
+                final allGenres = <String>{};
+                for (final item in searched) {
+                  allGenres.addAll(item.genres);
+                }
+                final genreList = allGenres.toList()..sort();
+
+                final filtered = (_genreFilter == null)
+                    ? searched
+                    : searched
+                        .where((e) => e.genres.contains(_genreFilter))
+                        .toList();
+
                 final continueWatching = filtered
                     .where((e) => e.positionMs > 0 && e.watchProgress < 0.95)
                     .take(10)
                     .toList();
 
-                final movies = filtered
-                    .where((e) => e.mediaType != MediaType.tvEpisode)
-                    .toList();
+                // Different encodes of the same movie collapse into one card.
+                final movieGroups = <String, List<MediaItem>>{};
+                for (final movie
+                    in filtered.where((e) => e.mediaType != MediaType.tvEpisode)) {
+                  movieGroups.putIfAbsent(movie.versionKey, () => []).add(movie);
+                }
+                final movies = movieGroups.values.map((e) => e.first).toList();
 
+                // Episodes group by TMDB id so a single failed match cannot
+                // split one show into two cards.
                 final seriesMap = <String, List<MediaItem>>{};
-                for (final ep in filtered
-                    .where((e) => e.mediaType == MediaType.tvEpisode)) {
-                  final key = ep.seriesName ?? ep.title ?? ep.fileName;
-                  seriesMap.putIfAbsent(key, () => []).add(ep);
+                for (final ep
+                    in filtered.where((e) => e.mediaType == MediaType.tvEpisode)) {
+                  seriesMap.putIfAbsent(ep.seriesKey, () => []).add(ep);
                 }
 
                 return RefreshIndicator(
-                  onRefresh: () =>
-                      ref.read(sourcesProvider.notifier).syncAllSources(),
+                  onRefresh: _runSync,
                   child: ListView(
                     padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
                     children: [
+                      if (genreList.isNotEmpty)
+                        _GenreFilterRow(
+                          genres: genreList,
+                          selected: _genreFilter,
+                          onSelect: (genre) =>
+                              setState(() => _genreFilter = genre),
+                        ),
                       if (continueWatching.isNotEmpty) ...[
                         const _SectionHeader(title: '继续观看'),
                         const SizedBox(height: 10),
@@ -160,6 +254,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                           isSeriesCard: true,
                         ),
                       ],
+                      if (movies.isEmpty && seriesMap.isEmpty) ...[
+                        const SizedBox(height: 60),
+                        const Center(
+                          child: Text(
+                            '当前筛选条件下没有内容',
+                            style: TextStyle(color: AppTheme.textSecondary),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 );
@@ -167,6 +270,69 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _GenreFilterRow extends StatelessWidget {
+  const _GenreFilterRow({
+    required this.genres,
+    required this.selected,
+    required this.onSelect,
+  });
+
+  final List<String> genres;
+  final String? selected;
+  final ValueChanged<String?> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 38,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        children: [
+          _chip(context, '全部', selected == null, () => onSelect(null)),
+          ...genres.map(
+            (g) => _chip(context, g, selected == g, () => onSelect(g)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _chip(
+    BuildContext context,
+    String label,
+    bool active,
+    VoidCallback onTap,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          decoration: BoxDecoration(
+            color: active
+                ? AppTheme.accent.withValues(alpha: 0.18)
+                : AppTheme.surface,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: active ? AppTheme.accent : AppTheme.border,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: active ? AppTheme.accent : AppTheme.textSecondary,
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -333,6 +499,29 @@ class _PosterGrid extends StatelessWidget {
                                 fontSize: 11,
                                 fontWeight: FontWeight.w600,
                                 color: AppTheme.accent,
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (!item.scraped)
+                        Positioned(
+                          bottom: 6,
+                          left: 6,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.redAccent.withValues(alpha: 0.85),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: const Text(
+                              '未匹配',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white,
                               ),
                             ),
                           ),

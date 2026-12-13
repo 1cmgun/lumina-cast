@@ -19,6 +19,9 @@ final mediaItemsProvider =
 
 final syncStatusProvider = StateProvider<String?>((ref) => null);
 
+/// Last scan result, kept so the settings screen can show what failed.
+final syncReportProvider = StateProvider<SyncReport?>((ref) => null);
+
 class SourcesNotifier extends AsyncNotifier<List<WebDavSource>> {
   final _uuid = const Uuid();
 
@@ -64,28 +67,37 @@ class SourcesNotifier extends AsyncNotifier<List<WebDavSource>> {
     ref.invalidate(mediaItemsProvider);
   }
 
-  Future<int> syncSource(WebDavSource source) async {
+  Future<SyncReport> syncSource(
+    WebDavSource source, {
+    bool forceRefresh = false,
+  }) async {
     final syncSvc = ref.read(librarySyncServiceProvider);
     ref.read(syncStatusProvider.notifier).state = '正在连接 ${source.name}...';
     try {
-      final count = await syncSvc.syncSource(
+      final report = await syncSvc.syncSource(
         source,
+        forceRefresh: forceRefresh,
         onProgress: (msg) {
           ref.read(syncStatusProvider.notifier).state = msg;
         },
       );
+      ref.read(syncReportProvider.notifier).state = report;
       ref.invalidate(mediaItemsProvider);
-      return count;
+      return report;
     } finally {
       ref.read(syncStatusProvider.notifier).state = null;
     }
   }
 
-  Future<void> syncAllSources() async {
+  Future<SyncReport> syncAllSources({bool forceRefresh = false}) async {
     final sources = await future;
+    var merged = const SyncReport();
     for (final s in sources) {
-      await syncSource(s);
+      final report = await syncSource(s, forceRefresh: forceRefresh);
+      merged = merged.merge(report);
     }
+    ref.read(syncReportProvider.notifier).state = merged;
+    return merged;
   }
 }
 
@@ -98,5 +110,35 @@ class MediaItemsNotifier extends AsyncNotifier<List<MediaItem>> {
   Future<void> refresh() async {
     ref.invalidateSelf();
     await future;
+  }
+
+  /// Applies a candidate the user picked by hand and locks it against rescans.
+  Future<MediaItem> applyManualMatch(
+    MediaItem item,
+    TmdbCandidate candidate,
+  ) async {
+    final tmdb = ref.read(tmdbServiceProvider);
+    final matched = await tmdb.applyCandidate(
+      item,
+      candidate,
+      confidence: 1,
+      locked: true,
+    );
+    await ref.read(databaseServiceProvider).saveMatchedMetadata(matched);
+    await refresh();
+    return matched;
+  }
+
+  /// Searches TMDB for the manual match screen.
+  Future<List<TmdbCandidate>> search(
+    String query, {
+    String? kind,
+    int? year,
+  }) {
+    return ref.read(tmdbServiceProvider).searchCandidates(
+          query: query,
+          kind: kind,
+          year: year,
+        );
   }
 }

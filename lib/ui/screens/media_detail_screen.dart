@@ -8,6 +8,7 @@ import '../../app/theme.dart';
 import '../../models/media_item.dart';
 import '../../providers/library_provider.dart';
 import '../widgets/cast_device_sheet.dart';
+import 'match_screen.dart';
 
 class MediaDetailScreen extends ConsumerWidget {
   const MediaDetailScreen({super.key, required this.item});
@@ -20,9 +21,9 @@ class MediaDetailScreen extends ConsumerWidget {
     final liveItem = allMedia.where((e) => e.id == item.id).firstOrNull ?? item;
 
     final relatedEpisodes = (liveItem.mediaType == MediaType.tvEpisode &&
-            liveItem.seriesName != null)
+            liveItem.seriesKey.isNotEmpty)
         ? (allMedia
-            .where((e) => e.seriesName == liveItem.seriesName)
+            .where((e) => e.seriesKey == liveItem.seriesKey)
             .toList()
           ..sort((a, b) {
             final s = (a.seasonNumber ?? 1).compareTo(b.seasonNumber ?? 1);
@@ -30,6 +31,13 @@ class MediaDetailScreen extends ConsumerWidget {
             return (a.episodeNumber ?? 1).compareTo(b.episodeNumber ?? 1);
           }))
         : <MediaItem>[];
+
+    final otherVersions = liveItem.mediaType == MediaType.tvEpisode
+        ? <MediaItem>[]
+        : allMedia
+            .where((e) =>
+                e.versionKey == liveItem.versionKey && e.id != liveItem.id)
+            .toList();
 
     final heroImage = liveItem.backdropUrl ?? liveItem.posterUrl;
 
@@ -39,6 +47,24 @@ class MediaDetailScreen extends ConsumerWidget {
           SliverAppBar(
             expandedHeight: 280,
             pinned: true,
+            actions: [
+              IconButton(
+                tooltip: '重新匹配',
+                icon: const Icon(Icons.auto_fix_high_rounded),
+                onPressed: () async {
+                  final changed = await Navigator.of(context).push<bool>(
+                    MaterialPageRoute(
+                      builder: (_) => MatchScreen(item: liveItem),
+                    ),
+                  );
+                  if (changed == true && context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('已应用手动匹配并锁定')),
+                    );
+                  }
+                },
+              ),
+            ],
             flexibleSpace: FlexibleSpaceBar(
               background: Stack(
                 fit: StackFit.expand,
@@ -78,6 +104,18 @@ class MediaDetailScreen extends ConsumerWidget {
                       color: AppTheme.textPrimary,
                     ),
                   ),
+                  if (liveItem.tagline != null &&
+                      liveItem.tagline!.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      liveItem.tagline!,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontStyle: FontStyle.italic,
+                        color: AppTheme.textSecondary,
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   Wrap(
                     spacing: 8,
@@ -90,13 +128,49 @@ class MediaDetailScreen extends ConsumerWidget {
                           label: 'TMDB ${liveItem.rating!.toStringAsFixed(1)}',
                           highlight: true,
                         ),
-                      _MetaTag(label: liveItem.extension.toUpperCase()),
+                      if (liveItem.runtimeMinutes != null &&
+                          liveItem.runtimeMinutes! > 0)
+                        _MetaTag(label: '${liveItem.runtimeMinutes} 分钟'),
+                      if (liveItem.airStatus != null)
+                        _MetaTag(label: liveItem.airStatus!),
+                      if (liveItem.totalEpisodes != null)
+                        _MetaTag(label: '共 ${liveItem.totalEpisodes} 集'),
+                      if (liveItem.country != null &&
+                          liveItem.country!.isNotEmpty)
+                        _MetaTag(label: liveItem.country!),
+                      _MetaTag(label: liveItem.qualityLabel),
                       if (liveItem.subtitles.isNotEmpty)
                         _MetaTag(
                           label: '${liveItem.subtitles.length} 条外挂字幕',
                         ),
+                      if (!liveItem.scraped)
+                        const _MetaTag(label: '未匹配', warning: true),
                     ],
                   ),
+                  if (liveItem.genres.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: liveItem.genres
+                          .map((g) => _GenreChip(label: g))
+                          .toList(),
+                    ),
+                  ],
+                  if (liveItem.castNames.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      '主演：${liveItem.castNames.join(' / ')}',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppTheme.textSecondary,
+                      ),
+                    ),
+                  ],
+                  if (!liveItem.scraped) ...[
+                    const SizedBox(height: 12),
+                    _UnmatchedHint(item: liveItem),
+                  ],
                   const SizedBox(height: 20),
                   Row(
                     children: [
@@ -171,16 +245,39 @@ class MediaDetailScreen extends ConsumerWidget {
                               : AppTheme.surface,
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(
-                            color: isCurrent
-                                ? AppTheme.accent
-                                : AppTheme.border,
+                            color:
+                                isCurrent ? AppTheme.accent : AppTheme.border,
                           ),
                         ),
                         child: ListTile(
+                          contentPadding:
+                              const EdgeInsets.symmetric(horizontal: 10),
+                          leading: ClipRRect(
+                            borderRadius: BorderRadius.circular(6),
+                            child: SizedBox(
+                              width: 72,
+                              height: 44,
+                              child: (ep.episodeStillUrl ?? ep.backdropUrl) !=
+                                      null
+                                  ? CachedNetworkImage(
+                                      imageUrl: (ep.episodeStillUrl ??
+                                          ep.backdropUrl)!,
+                                      fit: BoxFit.cover,
+                                    )
+                                  : Container(
+                                      color: AppTheme.surfaceElevated,
+                                      child: const Icon(
+                                        Icons.movie_outlined,
+                                        size: 18,
+                                      ),
+                                    ),
+                            ),
+                          ),
                           title: Text(
-                            'S${(ep.seasonNumber ?? 1).toString().padLeft(2, '0')}E${(ep.episodeNumber ?? 1).toString().padLeft(2, '0')} · ${ep.title ?? ep.fileName}',
+                            '${ep.episodeCode} · ${ep.title ?? ep.fileName}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 13),
                           ),
                           subtitle: ep.positionMs > 0
                               ? LinearProgressIndicator(
@@ -212,6 +309,50 @@ class MediaDetailScreen extends ConsumerWidget {
                       );
                     }),
                   ],
+                  if (otherVersions.isNotEmpty) ...[
+                    const SizedBox(height: 24),
+                    Text(
+                      '其他版本 (${otherVersions.length})',
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: AppTheme.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    ...otherVersions.map((v) {
+                      final sizeGb =
+                          (v.fileSize / (1024 * 1024 * 1024)).toStringAsFixed(1);
+                      return Container(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        decoration: BoxDecoration(
+                          color: AppTheme.surface,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: AppTheme.border),
+                        ),
+                        child: ListTile(
+                          title: Text(
+                            '${v.qualityLabel} · $sizeGb GB',
+                            style: const TextStyle(fontSize: 13),
+                          ),
+                          subtitle: Text(
+                            v.fileName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          trailing: IconButton(
+                            icon: const Icon(
+                              Icons.play_circle_outline,
+                              color: AppTheme.accent,
+                            ),
+                            onPressed: () =>
+                                context.push('/player', extra: v),
+                          ),
+                        ),
+                      );
+                    }),
+                  ],
                 ],
               ),
             ),
@@ -222,31 +363,89 @@ class MediaDetailScreen extends ConsumerWidget {
   }
 }
 
-class _MetaTag extends StatelessWidget {
-  const _MetaTag({required this.label, this.highlight = false});
+class _UnmatchedHint extends StatelessWidget {
+  const _UnmatchedHint({required this.item});
 
-  final String label;
-  final bool highlight;
+  final MediaItem item;
 
   @override
   Widget build(BuildContext context) {
     return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceElevated,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: AppTheme.border),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.info_outline, size: 16, color: AppTheme.textSecondary),
+          const SizedBox(width: 8),
+          const Expanded(
+            child: Text(
+              '这条没匹配到 TMDB，显示的是文件名。点右上角按钮可以手动选正确的条目。',
+              style: TextStyle(fontSize: 11, color: AppTheme.textSecondary),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _GenreChip extends StatelessWidget {
+  const _GenreChip({required this.label});
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceElevated,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: AppTheme.border),
+      ),
+      child: Text(
+        label,
+        style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary),
+      ),
+    );
+  }
+}
+
+class _MetaTag extends StatelessWidget {
+  const _MetaTag({
+    required this.label,
+    this.highlight = false,
+    this.warning = false,
+  });
+
+  final String label;
+  final bool highlight;
+  final bool warning;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color base = warning
+        ? Colors.redAccent
+        : (highlight ? AppTheme.accent : AppTheme.border);
+    return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
-        color: highlight
-            ? AppTheme.accent.withValues(alpha: 0.18)
+        color: (highlight || warning)
+            ? base.withValues(alpha: 0.18)
             : AppTheme.surfaceElevated,
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(
-          color: highlight ? AppTheme.accent : AppTheme.border,
-        ),
+        border: Border.all(color: base),
       ),
       child: Text(
         label,
         style: TextStyle(
           fontSize: 12,
           fontWeight: FontWeight.w500,
-          color: highlight ? AppTheme.accent : AppTheme.textSecondary,
+          color: (highlight || warning) ? base : AppTheme.textSecondary,
         ),
       ),
     );
