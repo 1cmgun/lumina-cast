@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   test:
     name: Run Unit Tests & Analyze
@@ -62,6 +65,23 @@ jobs:
             build/app/outputs/flutter-apk/app-release.apk
             build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
 
+      # Release assets are publicly downloadable without login,
+      # which is what lets the build be picked up automatically.
+      - name: Publish APK to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-android
+          name: LuminaCast Android 最新构建
+          body: |
+            自动构建产物，提交 ${{ github.sha }}
+            版本号见 pubspec.yaml，安装包为 arm64 精简版与通用版。
+          files: |
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            build/app/outputs/flutter-apk/app-release.apk
+          overwrite_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   build-ios:
     name: Build iOS Package (Unsigned IPA)
     needs: test
@@ -118,3 +138,16 @@ jobs:
         with:
           name: LuminaCast-iOS-IPA
           path: build/LuminaCast-unsigned.ipa
+
+      - name: Publish IPA to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-ios
+          name: LuminaCast iOS 最新构建
+          body: |
+            自动构建产物，提交 ${{ github.sha }}
+            未签名 IPA，需使用 AltStore / Sideloadly 等工具自签安装。
+          files: build/LuminaCast-unsigned.ipa
+          overwrite_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
