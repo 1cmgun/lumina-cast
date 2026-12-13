@@ -17,6 +17,9 @@ final castManagerProvider =
 final discoveredDevicesProvider =
     StateProvider<List<CastDevice>>((ref) => const []);
 
+final castDiagnosticsProvider =
+    StateProvider<DlnaDiscoveryReport?>((ref) => null);
+
 class CastManager extends Notifier<CastSessionState> {
   static const MethodChannel _lifecycleChannel =
       MethodChannel('com.luminacast/lifecycle');
@@ -40,29 +43,49 @@ class CastManager extends Notifier<CastSessionState> {
 
   Future<List<CastDevice>> scanAllDevices() async {
     final results = <CastDevice>[];
+    await _acquireDiscoveryMulticastLock();
 
-    final dlnaFuture = _ssdp.discover();
-    final castFuture = _chromecast.discoverDevices();
+    try {
+      final dlnaFuture = _ssdp.discoverWithReport();
+      final castFuture = _chromecast.discoverDevices();
 
-    final dlnaDevices = await dlnaFuture;
-    final castDevices = await castFuture;
+      final dlnaReport = await dlnaFuture;
+      final castDevices = await castFuture;
 
-    results.addAll(dlnaDevices);
-    results.addAll(castDevices);
+      ref.read(castDiagnosticsProvider.notifier).state = dlnaReport;
 
-    if (_airplay.isSupported) {
-      results.add(
-        const CastDevice(
-          id: 'ios_airplay_system_picker',
-          name: 'AirPlay / 隔空播放',
-          protocol: CastProtocol.airplay,
-          modelName: 'Apple TV / 支持隔空播放的电视',
-        ),
-      );
+      results.addAll(dlnaReport.devices);
+      results.addAll(castDevices);
+
+      if (_airplay.isSupported) {
+        results.add(
+          const CastDevice(
+            id: 'ios_airplay_system_picker',
+            name: 'AirPlay / 隔空播放',
+            protocol: CastProtocol.airplay,
+            modelName: 'Apple TV / 支持隔空播放的电视',
+          ),
+        );
+      }
+
+      ref.read(discoveredDevicesProvider.notifier).state = results;
+      return results;
+    } finally {
+      await _releaseDiscoveryMulticastLock();
     }
+  }
 
-    ref.read(discoveredDevicesProvider.notifier).state = results;
-    return results;
+  Future<CastDevice?> addManualDlnaDevice(String locationUrl) async {
+    final dev = await _ssdp.probeLocationUrl(locationUrl);
+    if (dev == null) return null;
+
+    final current = ref.read(discoveredDevicesProvider);
+    final updated = [
+      ...current.where((d) => d.id != dev.id),
+      dev,
+    ];
+    ref.read(discoveredDevicesProvider.notifier).state = updated;
+    return dev;
   }
 
   Future<void> startCasting({
@@ -342,6 +365,18 @@ class CastManager extends Notifier<CastSessionState> {
             );
       }
     });
+  }
+
+  Future<void> _acquireDiscoveryMulticastLock() async {
+    try {
+      await _lifecycleChannel.invokeMethod('acquireMulticastLock');
+    } catch (_) {}
+  }
+
+  Future<void> _releaseDiscoveryMulticastLock() async {
+    try {
+      await _lifecycleChannel.invokeMethod('releaseMulticastLock');
+    } catch (_) {}
   }
 
   Future<void> _startBackgroundKeepAlive(String title) async {

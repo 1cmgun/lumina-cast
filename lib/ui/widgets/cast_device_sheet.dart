@@ -35,6 +35,7 @@ class _CastDeviceSheet extends ConsumerStatefulWidget {
 
 class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
   bool _scanning = true;
+  bool _scanFailed = false;
   CastStreamMode _streamMode = CastStreamMode.auto;
 
   @override
@@ -44,16 +45,65 @@ class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
   }
 
   Future<void> _scan() async {
-    setState(() => _scanning = true);
-    await ref.read(castManagerProvider.notifier).scanAllDevices();
-    if (mounted) {
-      setState(() => _scanning = false);
+    setState(() {
+      _scanning = true;
+      _scanFailed = false;
+    });
+    try {
+      await ref.read(castManagerProvider.notifier).scanAllDevices();
+    } catch (_) {
+      if (mounted) _scanFailed = true;
+    } finally {
+      if (mounted) setState(() => _scanning = false);
     }
+  }
+
+  Future<void> _showManualAddDialog() async {
+    final controller = TextEditingController();
+    final url = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppTheme.surfaceElevated,
+        title: const Text('手动添加 DLNA 设备'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: '设备描述 URL',
+            hintText: 'http://192.168.1.50:49152/description.xml',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(controller.text.trim()),
+            child: const Text('连接探测'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+
+    if (url == null || url.isEmpty || !mounted) return;
+    final dev =
+        await ref.read(castManagerProvider.notifier).addManualDlnaDevice(url);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          dev != null ? '已添加设备：${dev.name}' : '未能识别该地址的 DLNA AVTransport 服务',
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final devices = ref.watch(discoveredDevicesProvider);
+    final diagnostics = ref.watch(castDiagnosticsProvider);
 
     return SafeArea(
       child: Padding(
@@ -86,6 +136,11 @@ class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
                       color: AppTheme.textPrimary,
                     ),
                   ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.add_link_rounded),
+                  onPressed: _showManualAddDialog,
+                  tooltip: '手动输入设备描述URL',
                 ),
                 if (_scanning)
                   const SizedBox(
@@ -137,35 +192,57 @@ class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
                 ],
               ),
             ),
-            const SizedBox(height: 14),
+            if (_scanFailed)
+              const Text('本次搜索未完成，请点右上角刷新重试。')
+            else if (diagnostics != null && !_scanning) ...[
+              const SizedBox(height: 8),
+              Text(
+                diagnostics.toSummaryString(),
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
             if (devices.isEmpty && !_scanning)
               Container(
                 width: double.infinity,
-                padding: const EdgeInsets.all(24),
+                padding: const EdgeInsets.all(20),
                 decoration: BoxDecoration(
                   color: AppTheme.surfaceElevated,
                   borderRadius: BorderRadius.circular(14),
                 ),
-                child: const Column(
+                child: Column(
                   children: [
-                    Icon(Icons.tv_off, size: 36, color: AppTheme.textSecondary),
-                    SizedBox(height: 10),
-                    Text(
-                      '未发现局域网设备',
+                    const Icon(Icons.tv_off,
+                        size: 36, color: AppTheme.textSecondary),
+                    const SizedBox(height: 10),
+                    const Text(
+                      '未发现局域网 DLNA 设备',
                       style: TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w500,
                         color: AppTheme.textPrimary,
                       ),
                     ),
-                    SizedBox(height: 4),
-                    Text(
-                      '请确保手机与电视连接同一 Wi-Fi，并已授予本地网络权限',
-                      textAlign: TextAlign.center,
+                    const SizedBox(height: 6),
+                    const Text(
+                      '1. 确认手机与电视连接同一 Wi-Fi（路由器勿开 AP 隔离）\n'
+                      '2. 如手机开启了 VPN / 科学上网，请先关闭或分流局域网\n'
+                      '3. 确认电视已开启 DLNA / 投屏接收端（如乐播投屏等）',
+                      textAlign: TextAlign.left,
                       style: TextStyle(
                         fontSize: 12,
+                        height: 1.5,
                         color: AppTheme.textSecondary,
                       ),
+                    ),
+                    const SizedBox(height: 12),
+                    OutlinedButton.icon(
+                      onPressed: _showManualAddDialog,
+                      icon: const Icon(Icons.add_link_rounded, size: 18),
+                      label: const Text('手动输入设备描述 URL'),
                     ),
                   ],
                 ),

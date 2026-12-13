@@ -103,7 +103,28 @@ class LocalMediaProxyServer {
       type: InternetAddressType.IPv4,
       includeLoopback: false,
     );
+    interfaces.sort((a, b) {
+      int score(String name) {
+        final lower = name.toLowerCase();
+        if (lower.startsWith('wlan') || lower.startsWith('en')) return 0;
+        if (lower.startsWith('eth') || lower.startsWith('ap')) return 1;
+        return 2;
+      }
+
+      return score(a.name).compareTo(score(b.name));
+    });
+
     for (final iface in interfaces) {
+      final lower = iface.name.toLowerCase();
+      if (lower.startsWith('tun') ||
+          lower.startsWith('utun') ||
+          lower.startsWith('tap') ||
+          lower.startsWith('ppp') ||
+          lower.startsWith('rmnet') ||
+          lower.startsWith('ccmni') ||
+          lower.startsWith('pdp_ip')) {
+        continue;
+      }
       for (final addr in iface.addresses) {
         if (_isPrivateIpv4(addr.address)) {
           return addr.address;
