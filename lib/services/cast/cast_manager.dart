@@ -32,6 +32,11 @@ class CastManager extends Notifier<CastSessionState> {
   Timer? _pollTimer;
   StreamSubscription<Map<dynamic, dynamic>>? _nativeEventSub;
 
+  /// 正在向电视下发 seek 时为 true，期间暂停进度轮询回写，
+  /// 否则渲染器返回的旧位置会让手机端进度条瞬间回弹。
+  bool _isSeeking = false;
+  int _seekSeq = 0;
+
   @override
   CastSessionState build() {
     ref.onDispose(() {
@@ -174,6 +179,10 @@ class CastManager extends Notifier<CastSessionState> {
         status: CastStatus.playing,
         activeStreamUrl: targetUrl,
         position: resumePos,
+        // 先用本地已知时长填充，电视端 GetPositionInfo 返回时长前也能拖动进度条。
+        duration: item.durationMs > 0
+            ? Duration(milliseconds: item.durationMs)
+            : state.duration,
       );
     } catch (e) {
       state = state.copyWith(
@@ -220,22 +229,59 @@ class CastManager extends Notifier<CastSessionState> {
     }
   }
 
+  /// 把播放进度同步到电视端。仅在用户松手时调用一次，拖动过程中不要调用。
   Future<void> seekTo(Duration position) async {
     final device = state.activeDevice;
     if (device == null) return;
-    state = state.copyWith(position: position);
 
-    switch (device.protocol) {
-      case CastProtocol.dlna:
-        await _dlna.seek(device.avTransportControlUrl!, position);
-        break;
-      case CastProtocol.airplay:
-        await _airplay.seek(position);
-        break;
-      case CastProtocol.chromecast:
-        await _chromecast.seek(position);
-        break;
+    final total = state.duration;
+    var target = position < Duration.zero ? Duration.zero : position;
+    if (total > Duration.zero && target > total) target = total;
+
+    // 先本地落位，让滑块立刻跟手，不必等电视回包。
+    state = state.copyWith(position: target, clearError: true);
+
+    final seq = ++_seekSeq;
+    _isSeeking = true;
+    final wasPlaying = state.status == CastStatus.playing;
+    try {
+      switch (device.protocol) {
+        case CastProtocol.dlna:
+          final controlUrl = device.avTransportControlUrl;
+          if (controlUrl == null) {
+            throw StateError('该设备未提供播放控制地址');
+          }
+          await _dlna.seek(controlUrl, target);
+          if (wasPlaying) _resumeIfPaused(controlUrl);
+          break;
+        case CastProtocol.airplay:
+          await _airplay.seek(target);
+          break;
+        case CastProtocol.chromecast:
+          await _chromecast.seek(target);
+          break;
+      }
+    } catch (e) {
+      state = state.copyWith(errorMessage: '调整进度失败：$e');
+    } finally {
+      // 多数电视在 seek 后仍会短暂上报旧位置，延后解除保护再让轮询接管。
+      Future<void>.delayed(const Duration(milliseconds: 900), () {
+        if (_seekSeq == seq) _isSeeking = false;
+      });
     }
+  }
+
+  /// 部分电视/投屏器收到 seek 后会停在暂停状态，这里兜底恢复播放。
+  void _resumeIfPaused(String controlUrl) {
+    Future<void>.delayed(const Duration(milliseconds: 700), () async {
+      try {
+        final transport = await _dlna.getTransportState(controlUrl);
+        if (transport == 'PAUSED_PLAYBACK') {
+          await _dlna.play(controlUrl);
+          state = state.copyWith(status: CastStatus.playing);
+        }
+      } catch (_) {}
+    });
   }
 
   Future<void> setVolume(int volume) async {
@@ -300,6 +346,7 @@ class CastManager extends Notifier<CastSessionState> {
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
       if (state.activeDevice?.id != device.id) return;
+      if (_isSeeking) return;
       try {
         final controlUrl = device.avTransportControlUrl!;
         final posInfo = await _dlna.getPositionInfo(controlUrl);

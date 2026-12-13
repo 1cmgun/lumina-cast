@@ -6,21 +6,40 @@ import '../../app/theme.dart';
 import '../../models/cast_device.dart';
 import '../../services/cast/cast_manager.dart';
 
-class CastRemoteScreen extends ConsumerWidget {
+class CastRemoteScreen extends ConsumerStatefulWidget {
   const CastRemoteScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<CastRemoteScreen> createState() => _CastRemoteScreenState();
+}
+
+class _CastRemoteScreenState extends ConsumerState<CastRemoteScreen> {
+  /// 拖动中的临时进度（毫秒）。为 null 表示没在拖。
+  /// 拖动时只更新这个值，松手才向电视下发一次 seek，
+  /// 避免手指移动过程中连续发请求、以及被轮询回写导致滑块回弹。
+  double? _dragMs;
+
+  @override
+  Widget build(BuildContext context) {
     final state = ref.watch(castManagerProvider);
     final manager = ref.read(castManagerProvider.notifier);
 
     final isPlaying = state.status == CastStatus.playing;
-    final maxMs = state.duration.inMilliseconds > 0
-        ? state.duration.inMilliseconds.toDouble()
-        : 1.0;
-    final curMs = state.position.inMilliseconds
+    final totalMs = state.duration.inMilliseconds;
+    final canSeek = totalMs > 0;
+    final maxMs = canSeek ? totalMs.toDouble() : 1.0;
+    final liveMs = state.position.inMilliseconds
         .clamp(0, maxMs.toInt())
         .toDouble();
+    final shownMs = (_dragMs ?? liveMs).clamp(0.0, maxMs).toDouble();
+    final isDragging = _dragMs != null;
+    final shownPosition = Duration(milliseconds: shownMs.toInt());
+
+    Future<void> commitSeek(double valueMs) async {
+      setState(() => _dragMs = valueMs);
+      await manager.seekTo(Duration(milliseconds: valueMs.toInt()));
+      if (mounted) setState(() => _dragMs = null);
+    }
 
     return Scaffold(
       appBar: AppBar(
@@ -89,14 +108,35 @@ class CastRemoteScreen extends ConsumerWidget {
                       : AppTheme.textSecondary,
                 ),
               ),
-              const SizedBox(height: 24),
-              Slider(
-                value: curMs,
-                max: maxMs,
-                activeColor: AppTheme.accent,
-                onChanged: (v) {
-                  manager.seekTo(Duration(milliseconds: v.toInt()));
-                },
+              if (state.status != CastStatus.error &&
+                  state.errorMessage != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  state.errorMessage!,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: Colors.redAccent,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 16),
+              SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: isDragging ? 6 : 4,
+                  thumbShape: RoundSliderThumbShape(
+                    enabledThumbRadius: isDragging ? 9 : 7,
+                  ),
+                ),
+                child: Slider(
+                  value: shownMs,
+                  max: maxMs,
+                  activeColor: AppTheme.accent,
+                  onChanged: canSeek
+                      ? (v) => setState(() => _dragMs = v)
+                      : null,
+                  onChangeEnd: canSeek ? (v) => commitSeek(v) : null,
+                ),
               ),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -104,14 +144,18 @@ class CastRemoteScreen extends ConsumerWidget {
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Text(
-                      _fmt(state.position),
-                      style: const TextStyle(
+                      _fmt(shownPosition),
+                      style: TextStyle(
                         fontSize: 12,
-                        color: AppTheme.textSecondary,
+                        fontWeight:
+                            isDragging ? FontWeight.w600 : FontWeight.w400,
+                        color: isDragging
+                            ? AppTheme.accent
+                            : AppTheme.textSecondary,
                       ),
                     ),
                     Text(
-                      _fmt(state.duration),
+                      canSeek ? _fmt(state.duration) : '--:--',
                       style: const TextStyle(
                         fontSize: 12,
                         color: AppTheme.textSecondary,
@@ -120,7 +164,18 @@ class CastRemoteScreen extends ConsumerWidget {
                   ],
                 ),
               ),
-              const SizedBox(height: 16),
+              if (!canSeek)
+                const Padding(
+                  padding: EdgeInsets.only(top: 6),
+                  child: Text(
+                    '电视端尚未上报影片时长，暂时无法拖动进度',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 12),
               Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
@@ -128,10 +183,13 @@ class CastRemoteScreen extends ConsumerWidget {
                     iconSize: 34,
                     icon: const Icon(Icons.replay_10_rounded),
                     onPressed: () {
-                      final target =
-                          state.position - const Duration(seconds: 15);
-                      manager.seekTo(
-                        target < Duration.zero ? Duration.zero : target,
+                      final target = shownPosition - const Duration(seconds: 15);
+                      commitSeek(
+                        (target < Duration.zero
+                                ? Duration.zero
+                                : target)
+                            .inMilliseconds
+                            .toDouble(),
                       );
                     },
                   ),
@@ -153,11 +211,19 @@ class CastRemoteScreen extends ConsumerWidget {
                   IconButton(
                     iconSize: 34,
                     icon: const Icon(Icons.forward_30_rounded),
-                    onPressed: () {
-                      manager.seekTo(
-                        state.position + const Duration(seconds: 30),
-                      );
-                    },
+                    onPressed: canSeek
+                        ? () {
+                            final target =
+                                shownPosition + const Duration(seconds: 30);
+                            commitSeek(
+                              (target > state.duration
+                                      ? state.duration
+                                      : target)
+                                  .inMilliseconds
+                                  .toDouble(),
+                            );
+                          }
+                        : null,
                   ),
                 ],
               ),
