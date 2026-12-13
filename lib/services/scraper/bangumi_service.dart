@@ -222,7 +222,7 @@ class BangumiService implements MetadataSource {
     final score = rating is Map ? _doubleOf(rating['score']) : null;
     final year = _yearOf(detail['date']) ?? candidate.year;
     final tags = _tagNames(detail['tags']);
-    final genres = tags.isEmpty ? candidate.kind : tags.take(4).toList();
+    final genres = tags.isEmpty ? <String>[candidate.kind] : tags.take(4).toList();
     final totalEpisodes =
         _intOf(detail['total_episodes']) ?? _intOf(detail['eps']);
 
