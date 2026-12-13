@@ -98,6 +98,7 @@ class CastManager extends Notifier<CastSessionState> {
     required MediaItem item,
     Duration? startFrom,
     CastStreamMode streamMode = CastStreamMode.auto,
+    int? subtitleIndex,
   }) async {
     final db = ref.read(databaseServiceProvider);
     final proxy = ref.read(localProxyProvider);
@@ -125,8 +126,12 @@ class CastManager extends Notifier<CastSessionState> {
       );
 
       final targetUrl = proxy.chooseBestStreamUrl(registered, item, streamMode);
-      final subtitleUrl = registered.subtitleUrls.isNotEmpty
-          ? registered.subtitleUrls.first
+      // Only the subtitle the user picked travels with the cast; renderers that
+      // do not understand CaptionInfoEx will simply ignore it.
+      final subtitleUrl = (subtitleIndex != null &&
+              subtitleIndex >= 0 &&
+              subtitleIndex < registered.subtitleUrls.length)
+          ? registered.subtitleUrls[subtitleIndex]
           : null;
       final resumePos = startFrom ?? Duration(milliseconds: item.positionMs);
 

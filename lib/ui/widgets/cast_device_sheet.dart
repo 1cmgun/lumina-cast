@@ -38,9 +38,13 @@ class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
   bool _scanFailed = false;
   CastStreamMode _streamMode = CastStreamMode.auto;
 
+  /// null = 不带字幕投屏；否则是 `item.subtitles` 的下标。
+  int? _subtitleIndex;
+
   @override
   void initState() {
     super.initState();
+    if (widget.item.subtitles.isNotEmpty) _subtitleIndex = 0;
     _scan();
   }
 
@@ -204,6 +208,51 @@ class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
                 ),
               ),
             ],
+            if (widget.item.subtitles.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    const Text(
+                      '投屏字幕：',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: AppTheme.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    _ModeChip(
+                      label: '不带',
+                      selected: _subtitleIndex == null,
+                      onTap: () => setState(() => _subtitleIndex = null),
+                    ),
+                    for (var i = 0;
+                        i < widget.item.subtitles.length && i < 6;
+                        i++) ...[
+                      const SizedBox(width: 8),
+                      _ModeChip(
+                        label: widget.item.subtitles[i].language == 'und'
+                            ? '字幕${i + 1}'
+                            : widget.item.subtitles[i].language.toUpperCase(),
+                        selected: _subtitleIndex == i,
+                        onTap: () => setState(() => _subtitleIndex = i),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                '字幕能否显示取决于电视是否支持 CaptionInfoEx 外挂字幕；'
+                '音轨由电视端按文件默认轨道选择，如需切换请在电视上操作。',
+                style: TextStyle(
+                  fontSize: 11,
+                  height: 1.4,
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+            ],
             const SizedBox(height: 12),
             if (devices.isEmpty && !_scanning)
               Container(
@@ -297,6 +346,7 @@ class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
                               item: widget.item,
                               startFrom: widget.startFrom,
                               streamMode: _streamMode,
+                              subtitleIndex: _subtitleIndex,
                             );
                         if (context.mounted) {
                           context.push('/cast-remote');

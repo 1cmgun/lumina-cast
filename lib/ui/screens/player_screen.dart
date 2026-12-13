@@ -36,6 +36,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   Timer? _saveTimer;
   RegisteredCastMedia? _registered;
 
+  /// All tracks the container exposes (audio / subtitle / video).
+  Tracks _tracks = const Tracks();
+
+  /// Currently selected tracks reported by the player.
+  Track _selected = const Track();
+  StreamSubscription<Tracks>? _tracksSub;
+  StreamSubscription<Track>? _selectedSub;
+
   @override
   void initState() {
     super.initState();
@@ -75,6 +83,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       });
       _player.stream.playing.listen((isPlaying) {
         if (mounted) setState(() => _playing = isPlaying);
+      });
+
+      // Track lists arrive after the container is parsed, so subscribe before
+      // opening the media to avoid missing the first emission.
+      _tracksSub = _player.stream.tracks.listen((tracks) {
+        if (mounted) setState(() => _tracks = tracks);
+      });
+      _selectedSub = _player.stream.track.listen((track) {
+        if (mounted) setState(() => _selected = track);
       });
 
       await _player.open(Media(registered.streamUrl));
@@ -134,46 +151,83 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   }
 
   Future<void> _showSubtitlePicker() async {
-    final subs = widget.item.subtitles;
-    final subUrls = _registered?.subtitleUrls ?? [];
+    final externalSubs = widget.item.subtitles;
+    final subUrls = _registered?.subtitleUrls ?? const <String>[];
+    final embedded = _tracks.subtitle
+        .where((t) => t.id != 'auto' && t.id != 'no' && !t.uri)
+        .toList();
+
     await showModalBottomSheet<void>(
       context: context,
       backgroundColor: AppTheme.surface,
+      isScrollControlled: true,
       builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+        child: ListView(
+          shrinkWrap: true,
           children: [
-            const ListTile(
-              title: Text(
-                '选择外挂字幕',
-                style: TextStyle(fontWeight: FontWeight.w600),
-              ),
-            ),
+            const _SheetHeader('字幕'),
             ListTile(
               leading: const Icon(Icons.subtitles_off_outlined),
               title: const Text('关闭字幕'),
+              selected: _selected.subtitle.id == 'no',
               onTap: () {
                 _player.setSubtitleTrack(SubtitleTrack.no());
                 Navigator.pop(ctx);
               },
             ),
-            for (var i = 0; i < subs.length; i++)
-              ListTile(
-                leading: const Icon(Icons.subtitles_outlined),
-                title: Text(subs[i].name),
-                subtitle: Text(subs[i].language.toUpperCase()),
-                onTap: () {
-                  if (i < subUrls.length) {
-                    _player.setSubtitleTrack(
-                      SubtitleTrack.uri(
-                        subUrls[i],
-                        title: subs[i].name,
-                        language: subs[i].language,
-                      ),
-                    );
-                  }
-                  Navigator.pop(ctx);
-                },
+            if (embedded.isNotEmpty) ...[
+              const _SheetSectionLabel('内封字幕'),
+              for (var i = 0; i < embedded.length; i++)
+                ListTile(
+                  leading: const Icon(Icons.closed_caption_outlined),
+                  title: Text(
+                    _trackLabel(
+                      embedded[i].title,
+                      embedded[i].language,
+                      embedded[i].codec,
+                      null,
+                      i,
+                      '内封字幕',
+                    ),
+                  ),
+                  trailing: embedded[i].isDefault == true
+                      ? const Text('默认', style: TextStyle(fontSize: 11))
+                      : null,
+                  selected: _selected.subtitle.id == embedded[i].id,
+                  onTap: () {
+                    _player.setSubtitleTrack(embedded[i]);
+                    Navigator.pop(ctx);
+                  },
+                ),
+            ],
+            if (externalSubs.isNotEmpty) ...[
+              const _SheetSectionLabel('外挂字幕'),
+              for (var i = 0; i < externalSubs.length; i++)
+                ListTile(
+                  leading: const Icon(Icons.subtitles_outlined),
+                  title: Text(externalSubs[i].name),
+                  subtitle: Text(externalSubs[i].language.toUpperCase()),
+                  onTap: () {
+                    if (i < subUrls.length) {
+                      _player.setSubtitleTrack(
+                        SubtitleTrack.uri(
+                          subUrls[i],
+                          title: externalSubs[i].name,
+                          language: externalSubs[i].language,
+                        ),
+                      );
+                    }
+                    Navigator.pop(ctx);
+                  },
+                ),
+            ],
+            if (embedded.isEmpty && externalSubs.isEmpty)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(20, 4, 20, 20),
+                child: Text(
+                  '这个文件没有内封字幕，也没有找到同名外挂字幕。',
+                  style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+                ),
               ),
           ],
         ),
@@ -181,9 +235,91 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     );
   }
 
+  Future<void> _showAudioPicker() async {
+    final audioTracks = _tracks.audio
+        .where((t) => t.id != 'auto' && t.id != 'no')
+        .toList();
+
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppTheme.surface,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            const _SheetHeader('音轨'),
+            ListTile(
+              leading: const Icon(Icons.hd_outlined),
+              title: const Text('自动（跟随文件默认）'),
+              selected: _selected.audio.id == 'auto',
+              onTap: () {
+                _player.setAudioTrack(AudioTrack.auto());
+                Navigator.pop(ctx);
+              },
+            ),
+            for (var i = 0; i < audioTracks.length; i++)
+              ListTile(
+                leading: const Icon(Icons.audiotrack_outlined),
+                title: Text(
+                  _trackLabel(
+                    audioTracks[i].title,
+                    audioTracks[i].language,
+                    audioTracks[i].codec,
+                    audioTracks[i].channelscount,
+                    i,
+                    '音轨',
+                  ),
+                ),
+                trailing: audioTracks[i].isDefault == true
+                    ? const Text('默认', style: TextStyle(fontSize: 11))
+                    : null,
+                selected: _selected.audio.id == audioTracks[i].id,
+                onTap: () {
+                  _player.setAudioTrack(audioTracks[i]);
+                  Navigator.pop(ctx);
+                },
+              ),
+            ListTile(
+              leading: const Icon(Icons.volume_off_outlined),
+              title: const Text('关闭音轨'),
+              selected: _selected.audio.id == 'no',
+              onTap: () {
+                _player.setAudioTrack(AudioTrack.no());
+                Navigator.pop(ctx);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _trackLabel(
+    String? title,
+    String? language,
+    String? codec,
+    int? channels,
+    int index,
+    String fallback,
+  ) {
+    final parts = <String>[];
+    final t = title?.trim();
+    final l = language?.trim();
+    final c = codec?.trim();
+    if (t != null && t.isNotEmpty) parts.add(t);
+    if (l != null && l.isNotEmpty && l != 'und') parts.add(l.toUpperCase());
+    if (c != null && c.isNotEmpty) parts.add(c.toUpperCase());
+    if (channels != null && channels > 0) parts.add('$channels 声道');
+    if (parts.isEmpty) parts.add('$fallback ${index + 1}');
+    return parts.join(' · ');
+  }
+
   @override
   void dispose() {
     _saveTimer?.cancel();
+    _tracksSub?.cancel();
+    _selectedSub?.cancel();
     _persistProgress();
     ref.invalidate(mediaItemsProvider);
     _player.dispose();
@@ -256,7 +392,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                             ),
                           ),
                         ),
-                        if (widget.item.subtitles.isNotEmpty)
+                        if (_tracks.audio.length > 2)
+                          IconButton(
+                            icon: const Icon(Icons.audiotrack_outlined),
+                            tooltip: '音轨',
+                            onPressed: _showAudioPicker,
+                          ),
+                        if (_tracks.subtitle.length > 2 ||
+                            widget.item.subtitles.isNotEmpty)
                           IconButton(
                             icon: const Icon(Icons.subtitles_outlined),
                             tooltip: '字幕',
@@ -355,5 +498,43 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     final m = (d.inMinutes % 60).toString().padLeft(2, '0');
     final s = (d.inSeconds % 60).toString().padLeft(2, '0');
     return h > 0 ? '$h:$m:$s' : '$m:$s';
+  }
+}
+
+class _SheetHeader extends StatelessWidget {
+  const _SheetHeader(this.title);
+
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      title: Text(
+        title,
+        style: const TextStyle(fontWeight: FontWeight.w600),
+      ),
+    );
+  }
+}
+
+class _SheetSectionLabel extends StatelessWidget {
+  const _SheetSectionLabel(this.label);
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 4),
+      child: Text(
+        label,
+        style: const TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.4,
+          color: AppTheme.textSecondary,
+        ),
+      ),
+    );
   }
 }
