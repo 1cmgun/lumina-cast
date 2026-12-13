@@ -183,6 +183,7 @@ class MediaItem {
   }
 
   MediaItem copyWith({
+    int? fileSize,
     MediaType? mediaType,
     String? title,
     String? seriesName,
@@ -221,7 +222,7 @@ class MediaItem {
       remotePath: remotePath,
       fileName: fileName,
       extension: extension,
-      fileSize: fileSize,
+      fileSize: fileSize ?? this.fileSize,
       mediaType: mediaType ?? this.mediaType,
       title: title ?? this.title,
       seriesName: seriesName ?? this.seriesName,
