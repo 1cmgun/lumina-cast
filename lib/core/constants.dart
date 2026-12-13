@@ -5,6 +5,11 @@ class AppConstants {
   static const String tmdbBaseUrl = 'https://api.themoviedb.org/3';
   static const String tmdbImageBaseUrl = 'https://image.tmdb.org/t/p';
   static const String secureTmdbKey = 'tmdb_api_key';
+  static const String secureTmdbBaseUrl = 'tmdb_base_url';
+  static const String secureScrapeSource = 'scrape_source_mode';
+
+  /// Bangumi 番组计划 — free, no key, reachable from mainland China.
+  static const String bangumiBaseUrl = 'https://api.bgm.tv';
 
   static const Set<String> videoExtensions = {
     'mp4',

@@ -125,7 +125,8 @@ class MediaDetailScreen extends ConsumerWidget {
                         _MetaTag(label: '${liveItem.year}'),
                       if (liveItem.rating != null && liveItem.rating! > 0)
                         _MetaTag(
-                          label: 'TMDB ${liveItem.rating!.toStringAsFixed(1)}',
+                          label:
+                              '${_sourceLabel(liveItem)} ${liveItem.rating!.toStringAsFixed(1)}',
                           highlight: true,
                         ),
                       if (liveItem.runtimeMinutes != null &&
@@ -415,7 +416,20 @@ class _GenreChip extends StatelessWidget {
   }
 }
 
+/// Human label for the provider that produced this match.
+String _sourceLabel(MediaItem item) {
+  switch (item.metadataSource) {
+    case 'bangumi':
+      return 'Bangumi';
+    case 'tmdb':
+      return 'TMDB';
+    default:
+      return item.tmdbId != null ? 'TMDB' : '评分';
+  }
+}
+
 class _MetaTag extends StatelessWidget {
+
   const _MetaTag({
     required this.label,
     this.highlight = false,

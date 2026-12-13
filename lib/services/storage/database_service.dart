@@ -8,14 +8,16 @@ import 'package:sqflite/sqflite.dart';
 import '../../core/constants.dart';
 import '../../models/media_item.dart';
 import '../../models/webdav_source.dart';
+import '../scraper/metadata_source.dart';
 
 final databaseServiceProvider = Provider<DatabaseService>((ref) {
   return DatabaseService();
 });
 
 /// Current schema version. v2 adds rich TMDB metadata, manual match locking and
-/// a persistent scrape cache.
-const int _schemaVersion = 2;
+/// a persistent scrape cache; v3 adds the metadata source columns so Bangumi
+/// matches can be stored next to TMDB ones.
+const int _schemaVersion = 3;
 
 class DatabaseService {
   Database? _db;
@@ -59,6 +61,8 @@ class DatabaseService {
             episode_end_number INTEGER,
             tmdb_id INTEGER,
             tmdb_kind TEXT,
+            metadata_source TEXT,
+            metadata_source_id TEXT,
             overview TEXT,
             tagline TEXT,
             poster_url TEXT,
@@ -140,6 +144,16 @@ class DatabaseService {
           await db.execute(
               'UPDATE media_items SET scraped = 0 WHERE tmdb_id IS NOT NULL');
         }
+        if (oldVersion < 3) {
+          await _addColumn(db, 'media_items', 'metadata_source', 'TEXT');
+          await _addColumn(db, 'media_items', 'metadata_source_id', 'TEXT');
+          // Rows scraped before v3 only know TMDB; backfill so the provider
+          // badge and manual re-match screen show the right source.
+          await db.execute(
+              "UPDATE media_items SET metadata_source = 'tmdb', "
+              "metadata_source_id = CAST(tmdb_id AS TEXT) "
+              'WHERE tmdb_id IS NOT NULL AND metadata_source IS NULL');
+        }
       },
     );
     return _db!;
@@ -184,6 +198,46 @@ class DatabaseService {
 
   Future<String> getTmdbApiKey() async {
     return (await _secureStorage.read(key: AppConstants.secureTmdbKey)) ?? '';
+  }
+
+  /// Optional mirror for `api.themoviedb.org`; empty means use the official host.
+  Future<void> saveTmdbBaseUrl(String baseUrl) async {
+    final trimmed = baseUrl.trim();
+    if (trimmed.isEmpty) {
+      await _secureStorage.delete(key: AppConstants.secureTmdbBaseUrl);
+    } else {
+      await _secureStorage.write(
+        key: AppConstants.secureTmdbBaseUrl,
+        value: trimmed,
+      );
+    }
+  }
+
+  Future<String> getTmdbBaseUrl() async {
+    return (await _secureStorage.read(key: AppConstants.secureTmdbBaseUrl)) ??
+        '';
+  }
+
+  /// Persisted scraping strategy: auto / tmdbOnly / bangumiOnly.
+  Future<void> saveScrapeSourceMode(String modeId) async {
+    await _secureStorage.write(
+      key: AppConstants.secureScrapeSource,
+      value: modeId,
+    );
+  }
+
+  Future<String> getScrapeSourceModeId() async {
+    return (await _secureStorage.read(key: AppConstants.secureScrapeSource)) ??
+        'auto';
+  }
+
+  /// Typed accessor for the scraping strategy.
+  Future<ScrapeSourceMode> getScrapeSourceMode() async {
+    return ScrapeSourceModeLabel.fromId(await getScrapeSourceModeId());
+  }
+
+  Future<void> saveScrapeSourceModeValue(ScrapeSourceMode mode) async {
+    await saveScrapeSourceMode(mode.id);
   }
 
   // --- WebDAV Sources ---
@@ -296,6 +350,8 @@ class DatabaseService {
       'episode_end_number': item.episodeEndNumber,
       'tmdb_id': item.tmdbId,
       'tmdb_kind': item.tmdbKind,
+      'metadata_source': item.metadataSource,
+      'metadata_source_id': item.metadataSourceId,
       'overview': item.overview,
       'tagline': item.tagline,
       'poster_url': item.posterUrl,
@@ -532,6 +588,8 @@ class DatabaseService {
       episodeEndNumber: row['episode_end_number'] as int?,
       tmdbId: row['tmdb_id'] as int?,
       tmdbKind: row['tmdb_kind'] as String?,
+      metadataSource: row['metadata_source'] as String?,
+      metadataSourceId: row['metadata_source_id'] as String?,
       overview: row['overview'] as String?,
       tagline: row['tagline'] as String?,
       posterUrl: row['poster_url'] as String?,

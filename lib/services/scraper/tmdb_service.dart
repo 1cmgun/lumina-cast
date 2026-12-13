@@ -1,262 +1,62 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' as math;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:uuid/uuid.dart';
-import 'package:xml/xml.dart';
 
 import '../../core/constants.dart';
 import '../../models/media_item.dart';
 import '../../models/webdav_source.dart';
 import '../storage/database_service.dart';
 import '../webdav/webdav_client.dart';
+import 'bangumi_service.dart';
 import 'media_name_parser.dart';
+import 'metadata_source.dart';
+import 'title_matcher.dart';
+
+export 'title_matcher.dart' show NfoMetadata, TitleMatcher;
+
+export 'metadata_source.dart'
+    show
+        MetadataCandidate,
+        MetadataException,
+        MetadataProvider,
+        MetadataProviderLabel,
+        MetadataSource,
+        ScrapeResult,
+        ScrapeRouter,
+        ScrapeSourceMode,
+        ScrapeSourceModeLabel;
 
 final tmdbServiceProvider = Provider<TmdbService>((ref) {
   return TmdbService(ref.read(databaseServiceProvider));
+});
+
+final bangumiServiceProvider = Provider<BangumiService>((ref) {
+  return BangumiService();
+});
+
+/// Resolves the provider order for one file, honouring the saved mode.
+final scrapeSourceModeProvider =
+    FutureProvider<ScrapeSourceMode>((ref) async {
+  return ref.read(databaseServiceProvider).getScrapeSourceMode();
 });
 
 final librarySyncServiceProvider = Provider<LibrarySyncService>((ref) {
   return LibrarySyncService(
     db: ref.read(databaseServiceProvider),
     tmdb: ref.read(tmdbServiceProvider),
+    bangumi: ref.read(bangumiServiceProvider),
   );
 });
 
-class TmdbException implements Exception {
-  const TmdbException(this.message, [this.statusCode]);
+/// Kept as an alias so existing call sites keep compiling.
+typedef TmdbException = MetadataException;
 
-  final String message;
-  final int? statusCode;
-
-  @override
-  String toString() => message;
-}
-
-/// One TMDB search hit with the confidence it earned against the file name.
-class TmdbCandidate {
-  TmdbCandidate({
-    required this.id,
-    required this.kind,
-    required this.title,
-    this.originalTitle,
-    this.year,
-    this.posterUrl,
-    this.backdropUrl,
-    this.overview,
-    this.rating,
-    this.popularity = 0,
-    this.score = 0,
-  });
-
-  final int id;
-
-  /// 'movie' or 'tv'.
-  final String kind;
-  final String title;
-  final String? originalTitle;
-  final int? year;
-  final String? posterUrl;
-  final String? backdropUrl;
-  final String? overview;
-  final double? rating;
-  final double popularity;
-
-  /// 0..1 confidence of this hit for the query that produced it.
-  double score;
-
-  bool get isMovie => kind == 'movie';
-}
-
-/// Fuzzy title matching used to rank TMDB hits. Works for Latin and CJK text
-/// because it falls back to character bigrams when word splitting is useless.
-class TitleMatcher {
-  TitleMatcher._();
-
-  static String normalize(String input) {
-    final lower = input.toLowerCase();
-    final buffer = StringBuffer();
-    for (var i = 0; i < lower.length; i++) {
-      final code = lower.codeUnitAt(i);
-      final ch = lower[i];
-      final isAsciiAlnum =
-          (code >= 48 && code <= 57) || (code >= 97 && code <= 122);
-      final isCjk = code >= 0x4e00 && code <= 0x9fff;
-      if (isAsciiAlnum || isCjk) {
-        buffer.write(ch);
-      } else {
-        buffer.write(' ');
-      }
-    }
-    return buffer.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
-  }
-
-  static double similarity(String a, String b) {
-    final na = normalize(a);
-    final nb = normalize(b);
-    if (na.isEmpty || nb.isEmpty) return 0;
-    if (na == nb) return 1;
-    if (na.length >= 3 && nb.contains(na)) return 0.88;
-    if (nb.length >= 3 && na.contains(nb)) return 0.88;
-
-    final dice = _dice(na.replaceAll(' ', ''), nb.replaceAll(' ', ''));
-    final tokenScore = _tokenJaccard(na, nb);
-    return math.max(dice, tokenScore * 0.95);
-  }
-
-  static double _dice(String a, String b) {
-    if (a.isEmpty || b.isEmpty) return 0;
-    if (a == b) return 1;
-    if (a.length < 2 || b.length < 2) return 0;
-    final aGrams = <String>{};
-    for (var i = 0; i < a.length - 1; i++) {
-      aGrams.add(a.substring(i, i + 2));
-    }
-    final bGrams = <String>{};
-    for (var i = 0; i < b.length - 1; i++) {
-      bGrams.add(b.substring(i, i + 2));
-    }
-    var intersection = 0;
-    for (final gram in aGrams) {
-      if (bGrams.contains(gram)) intersection++;
-    }
-    final total = aGrams.length + bGrams.length;
-    if (total == 0) return 0;
-    return 2 * intersection / total;
-  }
-
-  static double _tokenJaccard(String a, String b) {
-    final ta = a.split(' ').where((e) => e.isNotEmpty).toSet();
-    final tb = b.split(' ').where((e) => e.isNotEmpty).toSet();
-    if (ta.isEmpty || tb.isEmpty) return 0;
-    var shared = 0;
-    for (final token in ta) {
-      if (tb.contains(token)) shared++;
-    }
-    return shared / math.max(ta.length, tb.length);
-  }
-
-  static double score({
-    required String query,
-    required String title,
-    String? originalTitle,
-    int? queryYear,
-    int? candidateYear,
-    double popularity = 0,
-  }) {
-    var best = similarity(query, title);
-    if (originalTitle != null && originalTitle.isNotEmpty) {
-      best = math.max(best, similarity(query, originalTitle));
-    }
-
-    var result = best;
-    if (queryYear != null && candidateYear != null) {
-      final diff = (queryYear - candidateYear).abs();
-      if (diff == 0) {
-        result += 0.18;
-      } else if (diff == 1) {
-        result += 0.06;
-      } else if (diff <= 2) {
-        result -= 0.06;
-      } else {
-        result -= 0.3;
-      }
-    } else if (queryYear != null && candidateYear == null) {
-      result -= 0.04;
-    }
-
-    result += math.min(popularity / 2000, 0.05);
-    return result.clamp(0.0, 1.5).toDouble();
-  }
-}
-
-/// Result of trying to match one file.
-class ScrapeResult {
-  ScrapeResult({
-    required this.item,
-    this.candidate,
-    this.candidates = const [],
-    this.reason,
-  });
-
-  final MediaItem item;
-  final TmdbCandidate? candidate;
-  final List<TmdbCandidate> candidates;
-  final String? reason;
-
-  bool get matched => item.scraped;
-}
-
-/// NFO sidecar metadata. Read before TMDB so hand-curated libraries stay exact.
-class NfoMetadata {
-  const NfoMetadata({
-    this.title,
-    this.showTitle,
-    this.year,
-    this.season,
-    this.episode,
-    this.tmdbId,
-    this.kind,
-  });
-
-  final String? title;
-  final String? showTitle;
-  final int? year;
-  final int? season;
-  final int? episode;
-  final int? tmdbId;
-  final String? kind;
-
-  String? get searchTitle {
-    if (showTitle != null && showTitle!.trim().isNotEmpty) {
-      return showTitle!.trim();
-    }
-    if (title != null && title!.trim().isNotEmpty) return title!.trim();
-    return null;
-  }
-
-  static NfoMetadata? parse(String raw) {
-    try {
-      final doc = XmlDocument.parse(raw);
-
-      String? textOf(String name) {
-        final nodes = doc.findAllElements(name);
-        if (nodes.isEmpty) return null;
-        final value = nodes.first.innerText.trim();
-        return value.isEmpty ? null : value;
-      }
-
-      int? intOf(String name) {
-        final value = textOf(name);
-        if (value == null) return null;
-        return int.tryParse(value);
-      }
-
-      int? tmdbId;
-      for (final node in doc.findAllElements('uniqueid')) {
-        final type = node.getAttribute('type')?.toLowerCase();
-        if (type == 'tmdb') {
-          tmdbId = int.tryParse(node.innerText.trim());
-        }
-      }
-      tmdbId ??= intOf('tmdbid');
-
-      return NfoMetadata(
-        title: textOf('title'),
-        showTitle: textOf('showtitle'),
-        year: intOf('year'),
-        season: intOf('season'),
-        episode: intOf('episode'),
-        tmdbId: tmdbId,
-        kind: intOf('season') != null ? 'tv' : null,
-      );
-    } catch (_) {
-      return null;
-    }
-  }
-}
+/// Backwards-compatible alias: the manual match screen and library provider
+/// still talk about `TmdbCandidate`, which is now provider-agnostic.
+typedef TmdbCandidate = MetadataCandidate;
 
 class _ConcurrencyLimiter {
   _ConcurrencyLimiter(this.maxConcurrent);
@@ -284,13 +84,17 @@ class _ConcurrencyLimiter {
   }
 }
 
-class TmdbService {
+class TmdbService implements MetadataSource {
   TmdbService(this._db);
 
   final DatabaseService _db;
   final http.Client _client = http.Client();
   final _ConcurrencyLimiter _limiter = _ConcurrencyLimiter(4);
   String? _cachedKey;
+  String? _cachedBaseUrl;
+
+  @override
+  MetadataProvider get provider => MetadataProvider.tmdb;
 
   Future<String> _apiKey() async {
     if (_cachedKey == null) {
@@ -299,16 +103,45 @@ class TmdbService {
     return _cachedKey ?? '';
   }
 
+  /// Base URL for API calls. Users behind the GFW can point this at a mirror.
+  Future<String> _baseUrl() async {
+    if (_cachedBaseUrl == null) {
+      final custom = (await _db.getTmdbBaseUrl()).trim();
+      _cachedBaseUrl = custom.isEmpty
+          ? AppConstants.tmdbBaseUrl
+          : custom.replaceAll(RegExp(r'/+$'), '');
+    }
+    return _cachedBaseUrl!;
+  }
+
+  /// Images live on a different host; derive it from a mirror when possible,
+  /// otherwise fall back to the official CDN.
+  Future<String> _imageBaseUrl() async {
+    final base = await _baseUrl();
+    if (base == AppConstants.tmdbBaseUrl) {
+      return AppConstants.tmdbImageBaseUrl;
+    }
+    // Mirrors that proxy api.themoviedb.org usually also proxy image.tmdb.org
+    // under the same host, so swap the prefix and keep the /t/p suffix.
+    return base.replaceFirst(RegExp(r'/3/?$'), '') + '/t/p';
+  }
+
+  @override
+  Future<bool> isConfigured() async => (await _apiKey()).isNotEmpty;
+
   void invalidateKey() {
     _cachedKey = null;
+    _cachedBaseUrl = null;
   }
 
   /// Verifies an API key against a cheap endpoint.
-  Future<bool> validateKey(String apiKey) async {
+  @override
+  Future<bool> validateCredentials(String apiKey) async {
     final trimmed = apiKey.trim();
     if (trimmed.isEmpty) return false;
     try {
-      final uri = Uri.parse('${AppConstants.tmdbBaseUrl}/configuration')
+      final base = await _baseUrl();
+      final uri = Uri.parse('$base/configuration')
           .replace(queryParameters: {'api_key': trimmed});
       final resp =
           await _client.get(uri).timeout(const Duration(seconds: 10));
@@ -325,7 +158,7 @@ class TmdbService {
   }) async {
     final key = await _apiKey();
     if (key.isEmpty) {
-      throw const TmdbException('未配置 TMDB API Key');
+      throw const MetadataException('未配置 TMDB API Key');
     }
 
     final cacheKey = '$path?${_canonical(params)}';
@@ -337,10 +170,10 @@ class TmdbService {
       }
     }
 
+    final base = await _baseUrl();
     final allParams = <String, String>{'api_key': key};
     allParams.addAll(params);
-    final uri = Uri.parse('${AppConstants.tmdbBaseUrl}$path')
-        .replace(queryParameters: allParams);
+    final uri = Uri.parse('$base$path').replace(queryParameters: allParams);
 
     for (var attempt = 0; attempt < 4; attempt++) {
       try {
@@ -362,7 +195,7 @@ class TmdbService {
           continue;
         }
         if (resp.statusCode == 401) {
-          throw const TmdbException('TMDB API Key 无效或已失效', 401);
+          throw const MetadataException('TMDB API Key 无效或已失效', 401);
         }
         if (resp.statusCode == 404) {
           if (useCache) {
@@ -376,7 +209,7 @@ class TmdbService {
           continue;
         }
         return null;
-      } on TmdbException {
+      } on MetadataException {
         rethrow;
       } catch (_) {
         if (attempt == 3) return null;
@@ -442,10 +275,12 @@ class TmdbService {
       endpoints.add('/search/tv');
     }
 
+    final imageBase = await _imageBaseUrl();
     var results = await _searchEndpoints(
       endpoints: endpoints,
       query: trimmed,
       year: year,
+      imageBase: imageBase,
     );
 
     // A wrong year in the file name must never hide the right title.
@@ -454,6 +289,7 @@ class TmdbService {
         endpoints: endpoints,
         query: trimmed,
         year: null,
+        imageBase: imageBase,
       );
     }
     return results;
@@ -462,6 +298,7 @@ class TmdbService {
   Future<List<TmdbCandidate>> _searchEndpoints({
     required List<String> endpoints,
     required String query,
+    required String imageBase,
     int? year,
   }) async {
     final results = <TmdbCandidate>[];
@@ -477,7 +314,7 @@ class TmdbService {
       Map<String, dynamic>? data;
       try {
         data = await _get(endpoint, params);
-      } on TmdbException {
+      } on MetadataException {
         rethrow;
       } catch (_) {
         data = null;
@@ -512,7 +349,8 @@ class TmdbService {
           popularity: popularity,
         );
         results.add(
-          TmdbCandidate(
+          MetadataCandidate(
+            provider: MetadataProvider.tmdb,
             id: id,
             kind: isMovie ? 'movie' : 'tv',
             title: title,
@@ -520,8 +358,8 @@ class TmdbService {
                 ? map['original_title'] as String?
                 : map['original_name'] as String?,
             year: candidateYear,
-            posterUrl: _image(map['poster_path'], 'w342'),
-            backdropUrl: _image(map['backdrop_path'], 'w780'),
+            posterUrl: _image(map['poster_path'], 'w342', imageBase),
+            backdropUrl: _image(map['backdrop_path'], 'w780', imageBase),
             overview: map['overview'] as String?,
             rating: (map['vote_average'] as num?)?.toDouble(),
             popularity: popularity,
@@ -535,24 +373,27 @@ class TmdbService {
   }
 
   /// Full metadata lookup for one candidate, merged into [base].
+  @override
   Future<MediaItem> applyCandidate(
     MediaItem base,
-    TmdbCandidate candidate, {
+    MetadataCandidate candidate, {
     double? confidence,
     bool locked = false,
   }) async {
+    final imageBase = await _imageBaseUrl();
     if (candidate.isMovie) {
       final detail = await _getLocalized(
         '/movie/${candidate.id}',
         const {'append_to_response': 'credits'},
       );
       if (detail == null) {
-        throw const TmdbException('无法读取影片详情');
+        throw const MetadataException('无法读取影片详情');
       }
       return _buildMovieItem(
         base: base,
         candidate: candidate,
         detail: detail,
+        imageBase: imageBase,
         confidence: confidence,
         locked: locked,
       );
@@ -563,12 +404,13 @@ class TmdbService {
       const {'append_to_response': 'credits'},
     );
     if (detail == null) {
-      throw const TmdbException('无法读取剧集详情');
+      throw const MetadataException('无法读取剧集详情');
     }
     final item = _buildTvItem(
       base: base,
       candidate: candidate,
       detail: detail,
+      imageBase: imageBase,
       confidence: confidence,
       locked: locked,
     );
@@ -577,8 +419,9 @@ class TmdbService {
 
   MediaItem _buildMovieItem({
     required MediaItem base,
-    required TmdbCandidate candidate,
+    required MetadataCandidate candidate,
     required Map<String, dynamic> detail,
+    required String imageBase,
     double? confidence,
     bool locked = false,
   }) {
@@ -599,11 +442,15 @@ class TmdbService {
       episodeEndNumber: null,
       tmdbId: candidate.id,
       tmdbKind: 'movie',
+      metadataSource: MetadataProvider.tmdb.id,
+      metadataSourceId: '${candidate.id}',
       overview: _str(detail['overview']) ?? candidate.overview,
       tagline: _str(detail['tagline']),
-      posterUrl: _image(detail['poster_path'], 'w500') ?? candidate.posterUrl,
+      posterUrl: _image(detail['poster_path'], 'w500', imageBase) ??
+          candidate.posterUrl,
       backdropUrl:
-          _image(detail['backdrop_path'], 'w1280') ?? candidate.backdropUrl,
+          _image(detail['backdrop_path'], 'w1280', imageBase) ??
+              candidate.backdropUrl,
       episodeStillUrl: null,
       seasonPosterUrl: null,
       rating: _double(detail['vote_average']) ?? candidate.rating,
@@ -626,8 +473,9 @@ class TmdbService {
 
   MediaItem _buildTvItem({
     required MediaItem base,
-    required TmdbCandidate candidate,
+    required MetadataCandidate candidate,
     required Map<String, dynamic> detail,
+    required String imageBase,
     double? confidence,
     bool locked = false,
   }) {
@@ -648,13 +496,18 @@ class TmdbService {
       episodeEndNumber: base.episodeEndNumber,
       tmdbId: candidate.id,
       tmdbKind: 'tv',
+      metadataSource: MetadataProvider.tmdb.id,
+      metadataSourceId: '${candidate.id}',
       overview: _str(detail['overview']) ?? candidate.overview,
       tagline: _str(detail['tagline']),
-      posterUrl: _image(detail['poster_path'], 'w500') ?? candidate.posterUrl,
+      posterUrl: _image(detail['poster_path'], 'w500', imageBase) ??
+          candidate.posterUrl,
       backdropUrl:
-          _image(detail['backdrop_path'], 'w1280') ?? candidate.backdropUrl,
+          _image(detail['backdrop_path'], 'w1280', imageBase) ??
+              candidate.backdropUrl,
       episodeStillUrl: null,
-      seasonPosterUrl: _seasonPoster(detail, base.seasonNumber ?? 1),
+      seasonPosterUrl:
+          _seasonPoster(detail, base.seasonNumber ?? 1, imageBase),
       rating: _double(detail['vote_average']) ?? candidate.rating,
       genres: _genres(detail['genres']),
       castNames: _cast(detail['credits']),
@@ -685,7 +538,7 @@ class TmdbService {
     if (data == null) return item;
     final name = _str(data['name']);
     final overview = _str(data['overview']);
-    final still = _image(data['still_path'], 'w300');
+    final still = _image(data['still_path'], 'w300', await _imageBaseUrl());
     return MediaItem(
       id: item.id,
       sourceId: item.sourceId,
@@ -703,6 +556,8 @@ class TmdbService {
       episodeEndNumber: item.episodeEndNumber,
       tmdbId: item.tmdbId,
       tmdbKind: item.tmdbKind,
+      metadataSource: item.metadataSource,
+      metadataSourceId: item.metadataSourceId,
       overview: overview ?? item.overview,
       tagline: item.tagline,
       posterUrl: item.posterUrl,
@@ -728,18 +583,20 @@ class TmdbService {
   }
 
   /// Runs the whole match pipeline for one file.
+  @override
   Future<ScrapeResult> scrape({
     required MediaItem base,
     required ParsedMediaName parsed,
-    NfoMetadata? nfo,
+    dynamic nfo,
   }) async {
-    final nfoTitle = nfo?.searchTitle;
+    final nfoMeta = nfo is NfoMetadata ? nfo : null;
+    final nfoTitle = nfoMeta?.searchTitle;
     final query = (nfoTitle != null && nfoTitle.isNotEmpty)
         ? nfoTitle
         : parsed.queryTitle;
 
     final kind = parsed.isSeries ? 'tv' : 'movie';
-    final year = nfo?.year ?? parsed.year;
+    final year = nfoMeta?.year ?? parsed.year;
 
     final candidates = await searchCandidates(
       query: query,
@@ -770,9 +627,9 @@ class TmdbService {
 
   // --- helpers ---
 
-  String? _image(Object? path, String size) {
+  String? _image(Object? path, String size, String imageBase) {
     if (path is! String || path.isEmpty) return null;
-    return '${AppConstants.tmdbImageBaseUrl}/$size$path';
+    return '$imageBase/$size$path';
   }
 
   String? _str(Object? value) {
@@ -845,14 +702,18 @@ class TmdbService {
     return null;
   }
 
-  String? _seasonPoster(Map<String, dynamic> detail, int season) {
+  String? _seasonPoster(
+    Map<String, dynamic> detail,
+    int season,
+    String imageBase,
+  ) {
     final seasons = detail['seasons'];
     if (seasons is! List) return null;
     for (final entry in seasons) {
       if (entry is Map) {
         final number = (entry['season_number'] as num?)?.toInt();
         if (number == season) {
-          return _image(entry['poster_path'], 'w500');
+          return _image(entry['poster_path'], 'w500', imageBase);
         }
       }
     }
@@ -922,11 +783,23 @@ class LibrarySyncService {
   LibrarySyncService({
     required this.db,
     required this.tmdb,
+    required this.bangumi,
   });
 
   final DatabaseService db;
   final TmdbService tmdb;
+  final BangumiService bangumi;
   final _uuid = const Uuid();
+
+  /// Resolves the provider instance for an enum value.
+  MetadataSource _sourceFor(MetadataProvider provider) {
+    switch (provider) {
+      case MetadataProvider.bangumi:
+        return bangumi;
+      case MetadataProvider.tmdb:
+        return tmdb;
+    }
+  }
 
   Future<SyncReport> syncSource(
     WebDavSource source, {
@@ -936,7 +809,8 @@ class LibrarySyncService {
     final stopwatch = Stopwatch()..start();
     final password = await db.getSourcePassword(source.id);
     final client = WebDavClient(source: source, password: password);
-    final apiKey = await db.getTmdbApiKey();
+    final mode = await db.getScrapeSourceMode();
+    final tmdbKey = await db.getTmdbApiKey();
     final failures = <SyncFailure>[];
     var matched = 0;
     var skipped = 0;
@@ -1040,38 +914,60 @@ class LibrarySyncService {
           updatedAt: DateTime.now(),
         );
 
-        if (apiKey.isEmpty) {
+        // Work out which providers to try, in order, for this file.
+        final order = ScrapeRouter.orderFor(
+          mode: mode,
+          title: parsed.queryTitle,
+          fileName: d.video.name,
+        );
+        final usable = <MetadataProvider>[];
+        for (final provider in order) {
+          if (provider == MetadataProvider.tmdb && tmdbKey.isEmpty) continue;
+          usable.add(provider);
+        }
+
+        if (usable.isEmpty) {
+          // Nothing can run: TMDB-only mode without a key, or auto mode where
+          // the only routed provider is an unconfigured TMDB.
           items.add(base);
           failed++;
           continue;
         }
 
-        try {
-          final result = await tmdb.scrape(
-            base: base,
-            parsed: parsed,
-            nfo: nfo,
-          );
-          items.add(result.item);
-          if (result.item.scraped) {
-            matched++;
-          } else {
-            failed++;
-            failures.add(
-              SyncFailure(
-                fileName: d.video.name,
-                reason: result.reason ?? '未能匹配',
-              ),
+        ScrapeResult? result;
+        final reasons = <String>[];
+        for (final provider in usable) {
+          final svc = _sourceFor(provider);
+          try {
+            final attempt = await svc.scrape(
+              base: base,
+              parsed: parsed,
+              nfo: nfo,
             );
+            if (attempt.matched) {
+              result = attempt;
+              break;
+            }
+            reasons.add(attempt.reason ?? '${provider.label} 未匹配');
+          } on MetadataException catch (e) {
+            reasons.add(e.message);
+          } catch (e) {
+            reasons.add('${provider.label}: $e');
           }
-        } on TmdbException catch (e) {
+        }
+
+        if (result != null) {
+          items.add(result.item);
+          matched++;
+        } else {
           items.add(base);
           failed++;
-          failures.add(SyncFailure(fileName: d.video.name, reason: e.message));
-        } catch (e) {
-          items.add(base);
-          failed++;
-          failures.add(SyncFailure(fileName: d.video.name, reason: '$e'));
+          failures.add(
+            SyncFailure(
+              fileName: d.video.name,
+              reason: reasons.isEmpty ? '未能匹配' : reasons.join('；'),
+            ),
+          );
         }
       }
 
@@ -1089,7 +985,7 @@ class LibrarySyncService {
         removed: removed,
         failures: failures,
         elapsed: stopwatch.elapsed,
-        apiKeyMissing: apiKey.isEmpty,
+        apiKeyMissing: mode == ScrapeSourceMode.tmdbOnly && tmdbKey.isEmpty,
       );
     } finally {
       client.close();
