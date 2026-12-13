@@ -16,8 +16,11 @@ class SettingsScreen extends ConsumerStatefulWidget {
 
 class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   final _tmdbController = TextEditingController();
+  final _tmdbBaseUrlController = TextEditingController();
   String _lanIp = '...';
   bool _validating = false;
+  ScrapeSourceMode _mode = ScrapeSourceMode.auto;
+  bool _bangumiChecking = false;
 
   @override
   void initState() {
@@ -26,17 +29,25 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _loadSettings() async {
-    final key = await ref.read(databaseServiceProvider).getTmdbApiKey();
+    final db = ref.read(databaseServiceProvider);
+    final key = await db.getTmdbApiKey();
+    final baseUrl = await db.getTmdbBaseUrl();
+    final mode = await db.getScrapeSourceMode();
     final ip = await ref.read(localProxyProvider).getLocalLanIp();
     if (mounted) {
       _tmdbController.text = key;
-      setState(() => _lanIp = ip);
+      _tmdbBaseUrlController.text = baseUrl;
+      setState(() {
+        _lanIp = ip;
+        _mode = mode;
+      });
     }
   }
 
   @override
   void dispose() {
     _tmdbController.dispose();
+    _tmdbBaseUrlController.dispose();
     super.dispose();
   }
 
@@ -266,9 +277,101 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           ),
           const SizedBox(height: 24),
           const Text(
-            'TMDB 海报刮削',
+            '海报刮削源',
             style: TextStyle(
               fontSize: 16,
+              fontWeight: FontWeight.w600,
+              color: AppTheme.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: AppTheme.surface,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: AppTheme.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final mode in ScrapeSourceMode.values)
+                  RadioListTile<ScrapeSourceMode>(
+                    value: mode,
+                    groupValue: _mode,
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      mode.label,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                        color: AppTheme.textPrimary,
+                      ),
+                    ),
+                    subtitle: Text(
+                      mode.description,
+                      style: const TextStyle(
+                        fontSize: 11,
+                        height: 1.4,
+                        color: AppTheme.textSecondary,
+                      ),
+                    ),
+                    onChanged: (value) async {
+                      if (value == null) return;
+                      await ref
+                          .read(databaseServiceProvider)
+                          .saveScrapeSourceModeValue(value);
+                      if (!mounted) return;
+                      setState(() => _mode = value);
+                      ref.invalidate(scrapeSourceModeProvider);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            '刮削源已切换为「${value.label}」，下次扫描生效',
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              OutlinedButton.icon(
+                onPressed: _bangumiChecking
+                    ? null
+                    : () async {
+                        setState(() => _bangumiChecking = true);
+                        final ok = await ref
+                            .read(bangumiServiceProvider)
+                            .searchCandidates(query: '进击的巨人', kind: 'tv')
+                            .then((v) => v.isNotEmpty)
+                            .catchError((_) => false);
+                        if (!mounted) return;
+                        setState(() => _bangumiChecking = false);
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              ok
+                                  ? 'Bangumi 连接正常，无需 Key'
+                                  : 'Bangumi 连接失败，请检查网络',
+                            ),
+                          ),
+                        );
+                      },
+                icon: const Icon(Icons.wifi_tethering, size: 18),
+                label: Text(_bangumiChecking ? '检测中...' : '测试 Bangumi'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 20),
+          const Text(
+            'TMDB（可选）',
+            style: TextStyle(
+              fontSize: 14,
               fontWeight: FontWeight.w600,
               color: AppTheme.textPrimary,
             ),
@@ -278,7 +381,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             controller: _tmdbController,
             decoration: const InputDecoration(
               labelText: 'TMDB API Key (v3 auth)',
-              hintText: '填写后扫描 WebDAV 将自动匹配中文海报与简介',
+              hintText: '选「仅 Bangumi」时可留空',
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _tmdbBaseUrlController,
+            decoration: const InputDecoration(
+              labelText: '自定义 TMDB API 域名（可选）',
+              hintText: '如 https://tmdb.example.com/3，留空用官方地址',
             ),
           ),
           const SizedBox(height: 10),
@@ -290,12 +401,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                     : () async {
                         setState(() => _validating = true);
                         final key = _tmdbController.text.trim();
+                        final db = ref.read(databaseServiceProvider);
                         final tmdb = ref.read(tmdbServiceProvider);
-                        final ok = await tmdb.validateKey(key);
+                        // Save the base URL first so validation hits the mirror.
+                        await db.saveTmdbBaseUrl(_tmdbBaseUrlController.text);
+                        tmdb.invalidateKey();
+                        final ok = await tmdb.validateCredentials(key);
                         if (ok) {
-                          await ref
-                              .read(databaseServiceProvider)
-                              .saveTmdbApiKey(key);
+                          await db.saveTmdbApiKey(key);
                           tmdb.invalidateKey();
                         }
                         if (!mounted) return;
@@ -303,12 +416,14 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
                             content: Text(
-                              ok ? 'Key 有效，已安全保存' : 'Key 无效，请检查后重试',
+                              ok
+                                  ? 'Key 有效，已安全保存'
+                                  : 'Key 无效或域名不可达，请检查后重试',
                             ),
                           ),
                         );
                       },
-                child: Text(_validating ? '验证中...' : '保存并验证 Key'),
+                child: Text(_validating ? '验证中...' : '保存并验证'),
               ),
               const SizedBox(width: 10),
               OutlinedButton(
@@ -396,7 +511,7 @@ class _LastScanReportCard extends ConsumerWidget {
           if (report.apiKeyMissing) ...[
             const SizedBox(height: 6),
             const Text(
-              '未配置 TMDB API Key，本次只扫描了文件、没有刮削海报。',
+              '已选「仅 TMDB」但未配置 API Key，本次只扫描了文件、没有刮削海报。',
               style: TextStyle(fontSize: 12, color: Colors.redAccent),
             ),
           ],

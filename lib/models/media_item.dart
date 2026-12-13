@@ -52,6 +52,8 @@ class MediaItem {
     this.episodeEndNumber,
     this.tmdbId,
     this.tmdbKind,
+    this.metadataSource,
+    this.metadataSourceId,
     this.overview,
     this.tagline,
     this.posterUrl,
@@ -95,6 +97,13 @@ class MediaItem {
 
   /// 'movie' or 'tv' — needed to call the right detail endpoint later.
   final String? tmdbKind;
+
+  /// Which provider produced this match: 'tmdb', 'bangumi' or null (filename
+  /// only). Kept as a plain string so the DB stays schema-light.
+  final String? metadataSource;
+
+  /// Provider-native id (Bangumi subject id, TMDB id as string).
+  final String? metadataSourceId;
 
   final String? overview;
   final String? tagline;
@@ -156,10 +165,14 @@ class MediaItem {
   }
 
   /// Groups episodes of the same show into one card even when a single episode
-  /// failed to match, by falling back to TMDB id and then to the series name.
+  /// failed to match, by falling back to the provider id and then to the series
+  /// name.
   String get seriesKey {
     if (mediaType != MediaType.tvEpisode) return id;
     if (tmdbKind == 'tv' && tmdbId != null) return 'tv:$tmdbId';
+    if (metadataSourceId != null && metadataSource != null) {
+      return 'src:$metadataSource:$metadataSourceId';
+    }
     final name = (seriesName ?? title ?? fileName).toLowerCase().trim();
     return 'name:$name';
   }
@@ -169,6 +182,9 @@ class MediaItem {
   String get versionKey {
     if (mediaType == MediaType.tvEpisode) return seriesKey;
     if (tmdbKind == 'movie' && tmdbId != null) return 'movie:$tmdbId';
+    if (metadataSourceId != null && metadataSource != null) {
+      return 'src:$metadataSource:$metadataSourceId';
+    }
     final name = (title ?? fileName).toLowerCase().trim();
     return 'movie:$name:${year ?? ''}';
   }
@@ -194,6 +210,8 @@ class MediaItem {
     int? episodeEndNumber,
     int? tmdbId,
     String? tmdbKind,
+    String? metadataSource,
+    String? metadataSourceId,
     String? overview,
     String? tagline,
     String? posterUrl,
@@ -233,6 +251,8 @@ class MediaItem {
       episodeEndNumber: episodeEndNumber ?? this.episodeEndNumber,
       tmdbId: tmdbId ?? this.tmdbId,
       tmdbKind: tmdbKind ?? this.tmdbKind,
+      metadataSource: metadataSource ?? this.metadataSource,
+      metadataSourceId: metadataSourceId ?? this.metadataSourceId,
       overview: overview ?? this.overview,
       tagline: tagline ?? this.tagline,
       posterUrl: posterUrl ?? this.posterUrl,

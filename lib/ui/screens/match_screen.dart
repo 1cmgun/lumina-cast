@@ -24,8 +24,11 @@ class _MatchScreenState extends ConsumerState<MatchScreen> {
   String _kind = 'auto';
   bool _loading = false;
   String? _error;
-  List<TmdbCandidate> _results = const [];
+  List<MetadataCandidate> _results = const [];
   bool _searched = false;
+
+  /// null = let the router decide (auto mode).
+  MetadataProvider? _provider;
 
   @override
   void initState() {
@@ -57,9 +60,12 @@ class _MatchScreenState extends ConsumerState<MatchScreen> {
     });
     try {
       final kind = _kind == 'auto' ? null : _kind;
-      final results = await ref
-          .read(mediaItemsProvider.notifier)
-          .search(query, kind: kind, year: widget.item.year);
+      final results = await ref.read(mediaItemsProvider.notifier).search(
+            query,
+            kind: kind,
+            year: widget.item.year,
+            provider: _provider,
+          );
       if (!mounted) return;
       setState(() {
         _results = results;
@@ -74,7 +80,7 @@ class _MatchScreenState extends ConsumerState<MatchScreen> {
     }
   }
 
-  Future<void> _apply(TmdbCandidate candidate) async {
+  Future<void> _apply(MetadataCandidate candidate) async {
     setState(() => _loading = true);
     try {
       await ref
@@ -153,6 +159,30 @@ class _MatchScreenState extends ConsumerState<MatchScreen> {
                       label: '剧集',
                       selected: _kind == 'tv',
                       onTap: () => setState(() => _kind = 'tv'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    _KindChip(
+                      label: '智能路由',
+                      selected: _provider == null,
+                      onTap: () => setState(() => _provider = null),
+                    ),
+                    const SizedBox(width: 8),
+                    _KindChip(
+                      label: 'TMDB',
+                      selected: _provider == MetadataProvider.tmdb,
+                      onTap: () =>
+                          setState(() => _provider = MetadataProvider.tmdb),
+                    ),
+                    const SizedBox(width: 8),
+                    _KindChip(
+                      label: 'Bangumi',
+                      selected: _provider == MetadataProvider.bangumi,
+                      onTap: () =>
+                          setState(() => _provider = MetadataProvider.bangumi),
                     ),
                   ],
                 ),
@@ -253,6 +283,7 @@ class _MatchScreenState extends ConsumerState<MatchScreen> {
                       const SizedBox(height: 4),
                       Text(
                         [
+                          candidate.providerLabel,
                           candidate.isMovie ? '电影' : '剧集',
                           if (candidate.year != null) '${candidate.year}',
                           if (candidate.originalTitle != null &&

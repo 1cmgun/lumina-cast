@@ -115,10 +115,12 @@ class MediaItemsNotifier extends AsyncNotifier<List<MediaItem>> {
   /// Applies a candidate the user picked by hand and locks it against rescans.
   Future<MediaItem> applyManualMatch(
     MediaItem item,
-    TmdbCandidate candidate,
+    MetadataCandidate candidate,
   ) async {
-    final tmdb = ref.read(tmdbServiceProvider);
-    final matched = await tmdb.applyCandidate(
+    final svc = candidate.provider == MetadataProvider.bangumi
+        ? ref.read(bangumiServiceProvider)
+        : ref.read(tmdbServiceProvider);
+    final matched = await svc.applyCandidate(
       item,
       candidate,
       confidence: 1,
@@ -129,16 +131,48 @@ class MediaItemsNotifier extends AsyncNotifier<List<MediaItem>> {
     return matched;
   }
 
-  /// Searches TMDB for the manual match screen.
-  Future<List<TmdbCandidate>> search(
+  /// Searches one provider, or the routed order when [provider] is null.
+  Future<List<MetadataCandidate>> search(
     String query, {
     String? kind,
     int? year,
-  }) {
-    return ref.read(tmdbServiceProvider).searchCandidates(
-          query: query,
-          kind: kind,
-          year: year,
+    MetadataProvider? provider,
+  }) async {
+    if (provider != null) {
+      final svc = provider == MetadataProvider.bangumi
+          ? ref.read(bangumiServiceProvider)
+          : ref.read(tmdbServiceProvider);
+      if (provider == MetadataProvider.tmdb && !await svc.isConfigured()) {
+        throw const MetadataException('未配置 TMDB API Key');
+      }
+      return svc.searchCandidates(query: query, kind: kind, year: year);
+    }
+
+    final mode = await ref.read(databaseServiceProvider).getScrapeSourceMode();
+    final order = ScrapeRouter.orderFor(
+      mode: mode,
+      title: query,
+    );
+
+    final merged = <MetadataCandidate>[];
+    final errors = <String>[];
+    for (final p in order) {
+      final svc = p == MetadataProvider.bangumi
+          ? ref.read(bangumiServiceProvider)
+          : ref.read(tmdbServiceProvider);
+      if (!await svc.isConfigured()) continue;
+      try {
+        merged.addAll(
+          await svc.searchCandidates(query: query, kind: kind, year: year),
         );
+      } on MetadataException catch (e) {
+        errors.add(e.message);
+      }
+    }
+    if (merged.isEmpty && errors.isNotEmpty) {
+      throw MetadataException(errors.first);
+    }
+    merged.sort((a, b) => b.score.compareTo(a.score));
+    return merged;
   }
 }

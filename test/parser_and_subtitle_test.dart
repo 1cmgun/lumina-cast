@@ -4,6 +4,8 @@ import 'package:lumina_cast/models/media_item.dart';
 import 'package:lumina_cast/services/cast/dlna_service.dart';
 import 'package:lumina_cast/services/proxy/subtitle_converter.dart';
 import 'package:lumina_cast/services/scraper/media_name_parser.dart';
+import 'package:lumina_cast/services/scraper/metadata_source.dart';
+import 'package:lumina_cast/services/scraper/title_matcher.dart';
 import 'package:lumina_cast/services/scraper/tmdb_service.dart';
 
 void main() {
@@ -290,6 +292,116 @@ Dialogue: 0,0:00:10.50,0:00:13.25,Default,,0,0,0,,{\\pos(100,200)}第一行\\N�
       expect(
         dev.renderingControlUrl,
         'http://192.168.1.88:49152/upnp/control/RenderingControl1',
+      );
+    });
+  });
+  group('ScrapeRouter', () {
+    test('routes anime titles to Bangumi first in auto mode', () {
+      final order = ScrapeRouter.orderFor(
+        mode: ScrapeSourceMode.auto,
+        title: '进击的巨人',
+      );
+      expect(order.first, MetadataProvider.bangumi);
+      expect(order, contains(MetadataProvider.tmdb));
+    });
+
+    test('routes western movies to TMDB first in auto mode', () {
+      final order = ScrapeRouter.orderFor(
+        mode: ScrapeSourceMode.auto,
+        title: 'Inception',
+      );
+      expect(order.first, MetadataProvider.tmdb);
+      expect(order, contains(MetadataProvider.bangumi));
+    });
+
+    test('detects fansub release tags', () {
+      expect(
+        ScrapeRouter.looksAsian('Some Anime', fileName: '[Lilith-Raws] Show - 01 [BDRip 1080p].mkv'),
+        isTrue,
+      );
+      expect(ScrapeRouter.looksAsian('The Office'), isFalse);
+    });
+
+    test('honours explicit single-source modes', () {
+      expect(
+        ScrapeRouter.orderFor(
+          mode: ScrapeSourceMode.tmdbOnly,
+          title: '进击的巨人',
+        ),
+        [MetadataProvider.tmdb],
+      );
+      expect(
+        ScrapeRouter.orderFor(
+          mode: ScrapeSourceMode.bangumiOnly,
+          title: 'Inception',
+        ),
+        [MetadataProvider.bangumi],
+      );
+    });
+
+    test('parses mode ids with a safe default', () {
+      expect(ScrapeSourceModeLabel.fromId('bangumiOnly'),
+          ScrapeSourceMode.bangumiOnly);
+      expect(ScrapeSourceModeLabel.fromId('nonsense'), ScrapeSourceMode.auto);
+      expect(ScrapeSourceModeLabel.fromId(null), ScrapeSourceMode.auto);
+    });
+  });
+
+  group('TitleMatcher', () {
+    test('scores an exact CJK title highly', () {
+      expect(TitleMatcher.similarity('三体', '三体'), 1.0);
+    });
+
+    test('penalises a large year difference', () {
+      final same = TitleMatcher.score(
+        query: 'Dune',
+        title: 'Dune',
+        queryYear: 2021,
+        candidateYear: 2021,
+      );
+      final far = TitleMatcher.score(
+        query: 'Dune',
+        title: 'Dune',
+        queryYear: 2021,
+        candidateYear: 1984,
+      );
+      expect(same, greaterThan(far));
+    });
+  });
+
+  group('MediaItem provider keys', () {
+    MediaItem build({
+      String? source,
+      String? sourceId,
+      int? tmdbId,
+      String? tmdbKind,
+    }) {
+      return MediaItem(
+        id: 'a',
+        sourceId: 's',
+        remotePath: '/x.mkv',
+        fileName: 'x.mkv',
+        extension: 'mkv',
+        mediaType: MediaType.tvEpisode,
+        seriesName: 'Show',
+        tmdbId: tmdbId,
+        tmdbKind: tmdbKind,
+        metadataSource: source,
+        metadataSourceId: sourceId,
+      );
+    }
+
+    test('groups episodes by Bangumi subject id', () {
+      expect(
+        build(source: 'bangumi', sourceId: '123').seriesKey,
+        'src:bangumi:123',
+      );
+    });
+
+    test('still prefers the TMDB id when present', () {
+      expect(
+        build(tmdbId: 42, tmdbKind: 'tv').seriesKey,
+        'tv:42',
       );
     });
   });
