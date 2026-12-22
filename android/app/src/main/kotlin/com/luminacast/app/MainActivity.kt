@@ -68,6 +68,14 @@ class MainActivity : FlutterActivity() {
                             runOnUiThread { result.success(payload) }
                         }
                     }
+                    "probeLocation" -> {
+                        // 直连探测指定设备描述地址，用于部分不响应组播 M-SEARCH 的投屏器。
+                        val url = call.argument<String>("url") ?: ""
+                        ioExecutor.execute {
+                            val payload = probeLocationNative(url)
+                            runOnUiThread { result.success(payload) }
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -282,6 +290,56 @@ class MainActivity : FlutterActivity() {
             "packetCount" to packetCount,
             "errors" to errors
         )
+    }
+
+    /**
+     * 直接向指定 host:port 发一个普通 UDP M-SEARCH，等待单播应答里的 LOCATION。
+     * 一些投屏器（如极光快投）只对单播探测回复，对 239.255.255.250 组播不回。
+     * 返回：locations 列表（成功时非空）、error 文本。
+     */
+    private fun probeLocationNative(rawUrl: String): Map<String, Any> {
+        val out = LinkedHashMap<String, Any>()
+        val locations = LinkedHashSet<String>()
+        val errors = ArrayList<String>()
+        try {
+            val uri = java.net.URI(if (rawUrl.contains("://")) rawUrl else "http://$rawUrl")
+            val host = uri.host ?: return mapOf("locations" to locations.toList(), "errors" to listOf("bad url"))
+            val port = if (uri.port > 0) uri.port else 1900
+            val target = InetAddress.getByName(host)
+            val socket = DatagramSocket()
+            try {
+                socket.soTimeout = 1500
+                val stList = listOf("ssdp:all", "upnp:rootdevice", "urn:schemas-upnp-org:device:MediaRenderer:1")
+                for (st in stList) {
+                    val msg = ("M-SEARCH * HTTP/1.1\r\n" +
+                        "HOST: $host:$port\r\n" +
+                        "MAN: \"ssdp:discover\"\r\n" +
+                        "MX: 1\r\n" +
+                        "ST: $st\r\n\r\n").toByteArray(Charsets.UTF_8)
+                    socket.send(DatagramPacket(msg, msg.size, target, port))
+                }
+                val deadline = System.currentTimeMillis() + 2500
+                val buf = ByteArray(4096)
+                while (System.currentTimeMillis() < deadline) {
+                    try {
+                        val rx = DatagramPacket(buf, buf.size)
+                        socket.receive(rx)
+                        val text = String(rx.data, 0, rx.length, Charsets.UTF_8)
+                        if (isDiscoveryReply(text)) {
+                            extractLocationHeader(text)?.let { locations.add(it) }
+                        }
+                    } catch (_: SocketTimeoutException) {
+                    }
+                }
+            } finally {
+                try { socket.close() } catch (_: Throwable) {}
+            }
+        } catch (e: Throwable) {
+            errors.add(e.message ?: e.javaClass.simpleName)
+        }
+        out["locations"] = locations.toList()
+        out["errors"] = errors
+        return out
     }
 
     private fun findLanInterfaces(): List<Pair<NetworkInterface, InetAddress>> {

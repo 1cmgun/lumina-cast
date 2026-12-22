@@ -18,3 +18,6 @@ ios/.symlinks/
 ios/Flutter/ephemeral/
 android/.gradle/
 android/local.properties
+
+# 本地临时下载产物
+downloads/

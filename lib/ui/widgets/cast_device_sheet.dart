@@ -74,7 +74,7 @@ class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
           autofocus: true,
           decoration: const InputDecoration(
             labelText: '设备描述 URL',
-            hintText: 'http://192.168.1.50:49152/description.xml',
+            hintText: 'http://192.168.1.50:49152/description.xml 或 192.168.1.50:1900',
           ),
         ),
         actions: [
@@ -98,7 +98,7 @@ class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          dev != null ? '已添加设备：${dev.name}' : '未能识别该地址的 DLNA AVTransport 服务',
+          dev != null ? '已添加设备：${dev.name}' : '未能识别该地址的 DLNA AVTransport 服务（可直接填 192.168.x.x:1900 试单播探测）',
         ),
       ),
     );
@@ -207,6 +207,30 @@ class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
                   color: AppTheme.textSecondary,
                 ),
               ),
+              if (devices.isEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  diagnostics.describeOutcome(),
+                  style: const TextStyle(
+                    fontSize: 11,
+                    height: 1.4,
+                    color: AppTheme.accent,
+                  ),
+                ),
+              ],
+              if (diagnostics.errors.isNotEmpty) ...[
+                const SizedBox(height: 2),
+                // 只显示前两条，避免 254 个单播包产生的海量错误刷屏。
+                Text(
+                  '诊断: ${diagnostics.errors.take(2).join(' | ')}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 10,
+                    color: AppTheme.textSecondary,
+                  ),
+                ),
+              ],
             ],
             if (widget.item.subtitles.isNotEmpty) ...[
               const SizedBox(height: 8),
@@ -279,7 +303,9 @@ class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
                     const Text(
                       '1. 确认手机与电视连接同一 Wi-Fi（路由器勿开 AP 隔离）\n'
                       '2. 如手机开启了 VPN / 科学上网，请先关闭或分流局域网\n'
-                      '3. 确认电视已开启 DLNA / 投屏接收端（如乐播投屏等）',
+                      '3. 确认电视已开启 DLNA / 投屏接收端（如乐播投屏等）\n'
+                      '4. 极光快投等投屏器需先按遥控器「投屏」键进入接收模式\n'
+                      '5. 若仍搜不到，可点右上角图标手动填写设备描述 URL',
                       textAlign: TextAlign.left,
                       style: TextStyle(
                         fontSize: 12,

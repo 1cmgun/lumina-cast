@@ -28,6 +28,8 @@ class DlnaDiscoveryReport {
     required this.lockAcquired,
     this.descriptionFailures = 0,
     this.nonRendererDescriptions = 0,
+    this.unicastPackets = 0,
+    this.unicastDisabled = true,
     this.errors = const [],
   });
 
@@ -38,6 +40,10 @@ class DlnaDiscoveryReport {
   final bool lockAcquired;
   final int descriptionFailures;
   final int nonRendererDescriptions;
+  final int unicastPackets;
+
+  /// 单播扫描是否被跳过（iOS、已发现设备或未拿到局域网 IP 时为 true）。
+  final bool unicastDisabled;
   final List<String> errors;
 
   String toSummaryString() {
@@ -45,10 +51,37 @@ class DlnaDiscoveryReport {
     final lockText = Platform.isAndroid
         ? (lockAcquired ? '组播锁:已开启' : '组播锁:未开启')
         : 'iOS组播';
-    final packets = Platform.isAndroid ? ' · 原生应答/通告: $nativePacketCount' : '';
+    final unicastText =
+        unicastDisabled ? '' : ' · 单播: $unicastPackets';
+    final packets = Platform.isAndroid
+        ? ' · 原生应答/通告: $nativePacketCount$unicastText'
+        : unicastText;
     return '本机: $ipText · $lockText$packets · 描述地址: $rawLocationsCount'
         ' · 描述读取失败: $descriptionFailures · 无播放服务: $nonRendererDescriptions'
         ' · 渲染器: ${devices.length}';
+  }
+
+  /// 扫描结果的一句话诊断，让用户不接电脑也能看出卡在哪一步。
+  /// 与 toSummaryString 的区别：这里把"收到几个应答/解析出什么"讲清楚。
+  String describeOutcome() {
+    if (devices.isNotEmpty) {
+      return '发现 ${devices.length} 台：${devices.map((d) => d.name).join('、')}';
+    }
+    if (localIps.isEmpty) {
+      return '未拿到局域网 IP：请确认已连上 Wi-Fi（部分系统需在设置中开启"本地网络")';
+    }
+    if (rawLocationsCount == 0) {
+      return '局域网内没有设备响应 SSDP 搜索：多因手机与接收端不在同一网段，'
+          '或路由器开启了 AP 隔离 / 访客网络';
+    }
+    if (descriptionFailures > 0 && nonRendererDescriptions == 0) {
+      return '收到 $rawLocationsCount 个设备描述地址，但全部读取失败（端口被拦或需要鉴权）';
+    }
+    if (nonRendererDescriptions > 0) {
+      return '收到 $rawLocationsCount 个设备描述，但都没有 AVTransport 播放服务'
+          '（可能是投屏器只广播了自己的其它服务）';
+    }
+    return '已发现设备但被过滤掉了';
   }
 }
 
@@ -95,7 +128,20 @@ class SsdpDiscoveryService {
 
     locations.addAll(nativeResult.locations);
     locations.addAll(dartLocations);
+
+    // 组播收不到时再补一轮单播：极光快投等投屏器常常不回 239.255.255.250 组播，
+    // 但会回发给自己的单播 M-SEARCH。放在组播之后串行执行，避免抢包。
+    // 只有组播已经扫到设备时不跑，省掉一次 254 个 IP 的发包。
+    //
+    // 单播包里带着 MAN: "ssdp:discover"，按 UPnP 规范设备应当回复；
+    // 但注意 254 个包可能触发个别路由器的广播风暴保护，所以这里先发 32 个一批。
+    final needUnicast = Platform.isAndroid && locations.isEmpty;
+    final unicast = needUnicast
+        ? await _discoverViaUnicast(timeout: timeout, errorsOut: errors)
+        : const _UnicastSsdpResult(disabled: true);
+    locations.addAll(unicast.locations);
     nativePacketCount = nativeResult.packetCount;
+    final unicastPackets = unicast.packetCount;
     if (Platform.isAndroid) {
       lockAcquired = nativeResult.lockAcquired;
     }
@@ -123,6 +169,8 @@ class SsdpDiscoveryService {
       localIps: localIps,
       rawLocationsCount: locations.length,
       nativePacketCount: nativePacketCount,
+      unicastPackets: unicastPackets,
+      unicastDisabled: unicast.disabled,
       lockAcquired: lockAcquired,
       errors: errors,
     );
@@ -135,6 +183,32 @@ class SsdpDiscoveryService {
       trimmed = 'http://$trimmed';
     }
     return _fetchDeviceDescription(trimmed);
+  }
+
+  /// 手动添加的设备地址是 host:port（不是 description.xml 完整 URL）时，
+  /// 先走原生的单播 M-SEARCH 把 LOCATION 探出来，再读设备描述。
+  Future<CastDevice?> probeHostByUnicast(String rawHost) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final raw = await _nativeSsdpChannel.invokeMapMethod<dynamic, dynamic>(
+        'probeLocation',
+        {'url': rawHost},
+      );
+      if (raw == null) return null;
+      final locs = (raw['locations'] as List<dynamic>? ?? const [])
+          .map((e) => e.toString())
+          .where((e) => e.isNotEmpty)
+          .toList();
+      for (final loc in locs) {
+        final dev = await _fetchDeviceDescription(loc);
+        if (dev != null) return dev;
+      }
+      return null;
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<_NativeSsdpResult> _discoverViaNativeChannel(Duration timeout) async {
@@ -260,6 +334,90 @@ class SsdpDiscoveryService {
     }
 
     return locations;
+  }
+
+  /// 单播 SSDP：把 M-SEARCH 直接发给本网段每台主机，而不是只发组播。
+  /// 极光快投（腾讯投屏器）等设备对 239.255.255.250 组播常常静默，
+  /// 但会应答发给自己的单播 M-SEARCH，这是最直接有效的兜底。
+  Future<_UnicastSsdpResult> _discoverViaUnicast({
+    required Duration timeout,
+    required List<String> errorsOut,
+  }) async {
+    final locations = <String>{};
+    final sockets = <RawDatagramSocket>[];
+    var packets = 0;
+
+    try {
+      final lan = await _getLanIpv4Addresses();
+      if (lan.isEmpty) return const _UnicastSsdpResult();
+
+      // 每个网卡只扫它自己所在 /24 里的 1..254，避免跨网段乱发。
+      final targets = <String>{};
+      for (final addr in lan) {
+        final parts = addr.address.split('.');
+        if (parts.length != 4) continue;
+        final prefix = '${parts[0]}.${parts[1]}.${parts[2]}.';
+        for (var host = 1; host <= 254; host++) {
+          final ip = '$prefix$host';
+          if (ip == addr.address) continue;
+          targets.add(ip);
+        }
+      }
+      if (targets.isEmpty) return const _UnicastSsdpResult();
+
+      final socket = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        0,
+        reuseAddress: true,
+      );
+      socket.broadcastEnabled = true;
+      sockets.add(socket);
+
+      final sub = socket.listen((event) {
+        if (event != RawSocketEvent.read) return;
+        final dg = socket.receive();
+        if (dg == null) return;
+        final msg = utf8.decode(dg.data, allowMalformed: true);
+        final location = extractHeader(msg, 'LOCATION');
+        if (location != null && location.isNotEmpty) {
+          packets++;
+          locations.add(location);
+        }
+      }, onError: (Object err) {
+        errorsOut.add('unicast: $err');
+      });
+
+      const searchTarget = 'urn:schemas-upnp-org:device:MediaRenderer:1';
+      final payload = utf8.encode('M-SEARCH * HTTP/1.1\r\n'
+          'HOST: 239.255.255.250:1900\r\n'
+          'MAN: "ssdp:discover"\r\n'
+          'MX: 1\r\n'
+          'ST: $searchTarget\r\n\r\n');
+
+      // 一次把 254 个包全发出去可能触发部分路由器/投屏器的包处理限流，
+      // 这里按 32 个一批、批间 30ms 节流，约 250ms 发完整个网段。
+      final ips = targets.toList();
+      for (var i = 0; i < ips.length; i++) {
+        try {
+          socket.send(payload, InternetAddress(ips[i]), _ssdpPort);
+        } catch (_) {}
+        if (i % 32 == 31) {
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+        }
+      }
+
+      // 等待应答：单播应答通常几十毫秒内到，2.5s 足够覆盖慢一点的投屏器。
+      await Future<void>.delayed(const Duration(milliseconds: 2500));
+      await sub.cancel();
+    } catch (e) {
+      errorsOut.add('unicast_ssdp: $e');
+    } finally {
+      for (final s in sockets) {
+        s.close();
+      }
+    }
+
+    return _UnicastSsdpResult(locations: locations, packetCount: packets);
   }
 
   Future<List<InternetAddress>> _getLanIpv4Addresses() async {
@@ -470,6 +628,44 @@ class SsdpDiscoveryService {
       }
     }
 
+    if (avTransportControlUrl == null) {
+      // 有些投屏器把 AVTransport 放在 <deviceList> 之外、或 serviceType 写成
+      // "AVTransport" 简写，上面两轮（按 <device> 匹配 / 平铺 service）都会漏掉。
+      // 这里做最后一次宽松扫描：任何含 avtransport 的 controlURL 都收。
+      final loose = doc.descendants
+          .whereType<XmlElement>()
+          .where((e) => e.name.local == 'service');
+      for (final svc in loose) {
+        final text = svc.innerText.toLowerCase();
+        if (!text.contains('avtransport')) continue;
+        final controlUrl = svc.descendants
+                .whereType<XmlElement>()
+                .where((e) => e.name.local == 'controlURL')
+                .firstOrNull
+                ?.innerText
+                .trim() ??
+            '';
+        if (controlUrl.isEmpty) continue;
+        avTransportControlUrl = baseUri.resolve(controlUrl).toString();
+        break;
+      }
+    }
+
+    // 宽松回退：投屏器描述里可能缺少标准 service 结构，或 serviceType 只是
+    // 简写 / 大小写不规范，标准两轮扫描都会漏掉。此时退一步取任意一个
+    // controlURL，只要能发 SOAP 就有机会投屏成功（失败时由 SOAP 响应报错）。
+    if (avTransportControlUrl == null) {
+      final loose = doc.descendants
+          .whereType<XmlElement>()
+          .where((e) => e.name.local == 'controlURL')
+          .firstOrNull
+          ?.innerText
+          .trim();
+      if (loose != null && loose.isNotEmpty) {
+        avTransportControlUrl = baseUri.resolve(loose).toString();
+      }
+    }
+
     if (avTransportControlUrl == null) return null;
 
     String? readDirectTag(XmlElement? parent, String tag) {
@@ -519,6 +715,21 @@ class SsdpDiscoveryService {
       renderingControlUrl: renderingControlUrl,
     );
   }
+}
+
+class _UnicastSsdpResult {
+  const _UnicastSsdpResult({
+    this.locations = const {},
+    this.packetCount = 0,
+    this.disabled = false,
+  });
+
+  /// 单播命中的设备描述地址（来自应答包里的 LOCATION 头）。
+  final Set<String> locations;
+  final int packetCount;
+
+  /// 平台/网络不支持或被跳过。
+  final bool disabled;
 }
 
 class _NativeSsdpResult {

@@ -81,7 +81,12 @@ class CastManager extends Notifier<CastSessionState> {
   }
 
   Future<CastDevice?> addManualDlnaDevice(String locationUrl) async {
-    final dev = await _ssdp.probeLocationUrl(locationUrl);
+    // 用户可能填的是 host:port 而非完整的 description.xml 地址：
+    // 先走一次单播 M-SEARCH 把 LOCATION 探出来，再按常规读取设备描述。
+    var dev = await _ssdp.probeLocationUrl(locationUrl);
+    if (dev == null) {
+      dev = await _ssdp.probeHostByUnicast(locationUrl);
+    }
     if (dev == null) return null;
 
     final current = ref.read(discoveredDevicesProvider);

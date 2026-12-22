@@ -294,6 +294,68 @@ Dialogue: 0,0:00:10.50,0:00:13.25,Default,,0,0,0,,{\\pos(100,200)}第一行\\N�
         'http://192.168.1.88:49152/upnp/control/RenderingControl1',
       );
     });
+
+    test('falls back to any controlURL when serviceType is non-standard', () {
+      const xml = '<root><device>'
+          '<friendlyName>极光快投</friendlyName>'
+          '<serviceList><service>'
+          '<controlURL>/avtransport/control</controlURL>'
+          '</service></serviceList>'
+          '</device></root>';
+      final dev = SsdpDiscoveryService.parseDeviceDescriptionXml(
+        xml,
+        Uri.parse('http://192.168.1.66:1900/description.xml'),
+      );
+      expect(dev, isNotNull);
+      expect(dev!.name, '极光快投');
+      expect(
+        dev.avTransportControlUrl,
+        'http://192.168.1.66:1900/avtransport/control',
+      );
+    });
+
+    test('outcome text explains an empty scan instead of just saying none', () {
+      const noReply = DlnaDiscoveryReport(
+        devices: [],
+        localIps: ['192.168.1.5'],
+        rawLocationsCount: 0,
+        nativePacketCount: 0,
+        lockAcquired: true,
+        unicastDisabled: false,
+      );
+      expect(noReply.describeOutcome(), contains('同一网段'));
+      expect(noReply.toSummaryString(), contains('单播: 0'));
+
+      // 单播被跳过时（如已发现设备 / iOS）不应打印单播计数
+      const skipped = DlnaDiscoveryReport(
+        devices: [],
+        localIps: ['192.168.1.5'],
+        rawLocationsCount: 0,
+        nativePacketCount: 0,
+        lockAcquired: true,
+      );
+      expect(skipped.toSummaryString(), isNot(contains('单播')));
+
+      const onlyFailures = DlnaDiscoveryReport(
+        devices: [],
+        localIps: ['192.168.1.5'],
+        rawLocationsCount: 2,
+        nativePacketCount: 2,
+        lockAcquired: true,
+        descriptionFailures: 2,
+      );
+      expect(onlyFailures.describeOutcome(), contains('全部读取失败'));
+
+      const noAv = DlnaDiscoveryReport(
+        devices: [],
+        localIps: ['192.168.1.5'],
+        rawLocationsCount: 2,
+        nativePacketCount: 2,
+        lockAcquired: true,
+        nonRendererDescriptions: 2,
+      );
+      expect(noAv.describeOutcome(), contains('AVTransport'));
+    });
   });
   group('ScrapeRouter', () {
     test('routes anime titles to Bangumi first in auto mode', () {
