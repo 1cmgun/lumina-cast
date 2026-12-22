@@ -43,6 +43,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   Track _selected = const Track();
   StreamSubscription<Tracks>? _tracksSub;
   StreamSubscription<Track>? _selectedSub;
+  StreamSubscription<Duration>? _positionSub;
+  StreamSubscription<Duration>? _durationSub;
+  StreamSubscription<bool>? _playingSub;
+
+  /// Set as soon as the user leaves or the page is torn down. Every step of
+  /// [_initPlayback] checks it so a slow WebDAV handshake cannot resurrect the
+  /// player after the page is gone.
+  bool _disposed = false;
+
+  /// True while a leave request (back button / gesture) is being handled, so
+  /// holding the key never starts two teardowns in parallel.
+  bool _leaving = false;
 
   @override
   void initState() {
@@ -62,10 +74,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     try {
       final db = ref.read(databaseServiceProvider);
       final source = await db.getWebDavSourceById(widget.item.sourceId);
+      if (_disposed || !mounted) return;
       if (source == null) {
         throw StateError('找不到关联的 WebDAV 数据源');
       }
       final password = await db.getSourcePassword(source.id);
+      if (_disposed || !mounted) return;
       final proxy = ref.read(localProxyProvider);
 
       final registered = await proxy.registerMedia(
@@ -73,15 +87,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         password: password,
         media: widget.item,
       );
+      // The page may have been closed while registerMedia was still running;
+      // release the session instead of letting it leak a half-open upstream.
+      if (_disposed || !mounted) {
+        proxy.unregisterSession(registered.token);
+        return;
+      }
       _registered = registered;
 
-      _player.stream.position.listen((pos) {
+      _positionSub = _player.stream.position.listen((pos) {
         if (mounted) setState(() => _position = pos);
       });
-      _player.stream.duration.listen((dur) {
+      _durationSub = _player.stream.duration.listen((dur) {
         if (mounted) setState(() => _duration = dur);
       });
-      _player.stream.playing.listen((isPlaying) {
+      _playingSub = _player.stream.playing.listen((isPlaying) {
         if (mounted) setState(() => _playing = isPlaying);
       });
 
@@ -95,8 +115,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       });
 
       await _player.open(Media(registered.streamUrl));
+      if (_disposed) return;
 
-      if (registered.subtitleUrls.isNotEmpty) {
+      if (registered.subtitleUrls.isNotEmpty &&
+          widget.item.subtitles.isNotEmpty) {
         await _player.setSubtitleTrack(
           SubtitleTrack.uri(
             registered.subtitleUrls.first,
@@ -106,11 +128,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         );
       }
 
-      if (widget.item.positionMs > 5000) {
+      if (widget.item.positionMs > 5000 && !_disposed) {
         await Future<void>.delayed(const Duration(milliseconds: 500));
+        if (_disposed) return;
         await _player.seek(Duration(milliseconds: widget.item.positionMs));
       }
 
+      if (_disposed) return;
       _saveTimer = Timer.periodic(
         const Duration(seconds: 5),
         (_) => _persistProgress(),
@@ -120,7 +144,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         setState(() => _initializing = false);
       }
     } catch (e) {
-      if (mounted) {
+      if (!_disposed && mounted) {
         setState(() {
           _error = e.toString();
           _initializing = false;
@@ -130,12 +154,91 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   }
 
   Future<void> _persistProgress() async {
+    if (_disposed) return;
     if (_duration <= Duration.zero) return;
-    await ref.read(databaseServiceProvider).updateWatchProgress(
-          mediaId: widget.item.id,
-          positionMs: _position.inMilliseconds,
-          durationMs: _duration.inMilliseconds,
-        );
+    try {
+      await ref.read(databaseServiceProvider).updateWatchProgress(
+            mediaId: widget.item.id,
+            positionMs: _position.inMilliseconds,
+            durationMs: _duration.inMilliseconds,
+          );
+    } catch (_) {
+      // Losing a progress write must never block leaving the player.
+    }
+  }
+
+  /// Single teardown path for the player widget.
+  ///
+  /// `ref` is only safe to touch while the widget is still mounted, so callers
+  /// that run before `dispose` (back button, back gesture) reach this first and
+  /// `dispose` simply runs it again. Everything here is idempotent: media_kit
+  /// tolerates stop/dispose being called twice, and canceling the same
+  /// subscriptions twice is a no-op — far better than a half-stopped player
+  /// that keeps decoding audio.
+  Future<void> _shutdownPlayback({bool releaseRef = true}) async {
+    if (_disposed) return;
+    _disposed = true;
+
+    _saveTimer?.cancel();
+    _saveTimer = null;
+
+    await _tracksSub?.cancel();
+    await _selectedSub?.cancel();
+    await _positionSub?.cancel();
+    await _durationSub?.cancel();
+    await _playingSub?.cancel();
+    _tracksSub = null;
+    _selectedSub = null;
+    _positionSub = null;
+    _durationSub = null;
+    _playingSub = null;
+
+    if (releaseRef) {
+      // Persist the final position while the ProviderScope is still alive.
+      await _persistProgress();
+      try {
+        ref.invalidate(mediaItemsProvider);
+      } catch (_) {}
+    }
+
+    // Proxy session only exists once registerMedia finished; release the
+    // upstream connection so it cannot keep feeding the old player.
+    final token = _registered?.token;
+    if (token != null && releaseRef) {
+      try {
+        ref.read(localProxyProvider).unregisterSession(token);
+      } catch (_) {}
+    }
+
+    try {
+      await _player.stop();
+    } catch (_) {}
+    try {
+      await _player.dispose();
+    } catch (_) {}
+  }
+
+  /// Leaves the player page: stop playback, release the proxy session, then pop
+  /// exactly one route.
+  ///
+  /// Deliberately guarded by [_leaving] so a double tap on the back button (or
+  /// a back press racing with the AppBar button) cannot pop twice — popping
+  /// twice is what used to send the app straight back to the home screen.
+  Future<void> _handleBack() async {
+    if (_leaving) return;
+    _leaving = true;
+    try {
+      await _shutdownPlayback();
+      if (!mounted) return;
+      // Pop one route only when this page is really on top of the stack.
+      // Trying to pop the root route is what exited the app.
+      final navigator = Navigator.of(context);
+      if (navigator.canPop()) {
+        navigator.pop();
+      }
+    } finally {
+      _leaving = false;
+    }
   }
 
   Future<void> _handoffToCast() async {
@@ -148,6 +251,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       item: widget.item,
       startFrom: currentPos,
     );
+    // The device sheet itself never starts local playback again, but a
+    // rendered frame or a pending seek may have left the decoder running.
+    if (!_disposed && mounted && _playing) {
+      _player.pause();
+    }
   }
 
   Future<void> _showSubtitlePicker() async {
@@ -317,12 +425,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   @override
   void dispose() {
-    _saveTimer?.cancel();
-    _tracksSub?.cancel();
-    _selectedSub?.cancel();
-    _persistProgress();
-    ref.invalidate(mediaItemsProvider);
-    _player.dispose();
+    // The normal path is _handleBack -> _shutdownPlayback, which already ran
+    // and marked _disposed. If the page is removed some other way (system
+    // back, route replacement), shut the player down here and do not touch
+    // `ref` (Riverpod forbids it once the widget is being disposed).
+    _shutdownPlayback(releaseRef: false);
     WakelockPlus.disable();
     SystemChrome.setPreferredOrientations([
       DeviceOrientation.portraitUp,
@@ -332,162 +439,187 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: GestureDetector(
-        onTap: () => setState(() => _showOverlay = !_showOverlay),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            Center(
-              child: Video(
-                controller: _controller,
-                controls: NoVideoControls,
-              ),
-            ),
-            if (_initializing)
-              const Center(child: CircularProgressIndicator()),
-            if (_error != null)
+    return PopScope(
+      // Handle Android back / iOS swipe-back ourselves: stop the player and
+      // pop exactly one route. Letting the framework pop first leaves the
+      // native player running for a moment, which is the "sound keeps playing
+      // after I left" symptom.
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop) {
+          _handleBack();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: GestureDetector(
+          onTap: () => setState(() => _showOverlay = !_showOverlay),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
               Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Text(
-                    '播放失败: $_error',
-                    style: const TextStyle(color: Colors.redAccent),
-                  ),
+                child: Video(
+                  controller: _controller,
+                  controls: NoVideoControls,
                 ),
               ),
-            if (_showOverlay) ...[
-              Container(
-                decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Colors.black87,
-                      Colors.transparent,
-                      Colors.transparent,
-                      Colors.black87,
+              if (_initializing)
+                const Center(child: CircularProgressIndicator()),
+              if (_error != null)
+                Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          '播放失败: $_error',
+                          style: const TextStyle(color: Colors.redAccent),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _handleBack,
+                        child: const Text('返回'),
+                      ),
                     ],
                   ),
                 ),
-              ),
-              SafeArea(
-                child: Column(
-                  children: [
-                    Row(
-                      children: [
-                        IconButton(
-                          icon: const Icon(Icons.arrow_back_ios_new),
-                          onPressed: () => Navigator.of(context).pop(),
-                        ),
-                        Expanded(
-                          child: Text(
-                            widget.item.displayTitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                        if (_tracks.audio.length > 2)
-                          IconButton(
-                            icon: const Icon(Icons.audiotrack_outlined),
-                            tooltip: '音轨',
-                            onPressed: _showAudioPicker,
-                          ),
-                        if (_tracks.subtitle.length > 2 ||
-                            widget.item.subtitles.isNotEmpty)
-                          IconButton(
-                            icon: const Icon(Icons.subtitles_outlined),
-                            tooltip: '字幕',
-                            onPressed: _showSubtitlePicker,
-                          ),
-                        IconButton(
-                          icon: const Icon(
-                            Icons.cast_rounded,
-                            color: AppTheme.accent,
-                          ),
-                          tooltip: '投屏接力',
-                          onPressed: _handoffToCast,
-                        ),
+              if (_showOverlay) ...[
+                Container(
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Colors.black87,
+                        Colors.transparent,
+                        Colors.transparent,
+                        Colors.black87,
                       ],
                     ),
-                    const Spacer(),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        IconButton(
-                          iconSize: 36,
-                          icon: const Icon(Icons.replay_10_rounded),
-                          onPressed: () {
-                            final next = _position - const Duration(seconds: 10);
-                            _player.seek(
-                              next < Duration.zero ? Duration.zero : next,
-                            );
-                          },
-                        ),
-                        const SizedBox(width: 24),
-                        IconButton(
-                          iconSize: 56,
-                          icon: Icon(
-                            _playing
-                                ? Icons.pause_circle_filled_rounded
-                                : Icons.play_circle_filled_rounded,
-                            color: AppTheme.accent,
-                          ),
-                          onPressed: _player.playOrPause,
-                        ),
-                        const SizedBox(width: 24),
-                        IconButton(
-                          iconSize: 36,
-                          icon: const Icon(Icons.forward_30_rounded),
-                          onPressed: () {
-                            final next = _position + const Duration(seconds: 30);
-                            _player.seek(next);
-                          },
-                        ),
-                      ],
-                    ),
-                    const Spacer(),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                      child: Row(
+                  ),
+                ),
+                SafeArea(
+                  child: Column(
+                    children: [
+                      Row(
                         children: [
-                          Text(
-                            _formatDuration(_position),
-                            style: const TextStyle(fontSize: 12),
+                          IconButton(
+                            icon: const Icon(Icons.arrow_back_ios_new),
+                            onPressed: _handleBack,
                           ),
                           Expanded(
-                            child: Slider(
-                              value: _duration.inMilliseconds > 0
-                                  ? _position.inMilliseconds
-                                      .clamp(0, _duration.inMilliseconds)
-                                      .toDouble()
-                                  : 0,
-                              max: _duration.inMilliseconds > 0
-                                  ? _duration.inMilliseconds.toDouble()
-                                  : 1,
-                              activeColor: AppTheme.accent,
-                              onChanged: (v) {
-                                _player.seek(Duration(milliseconds: v.toInt()));
-                              },
+                            child: Text(
+                              widget.item.displayTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
-                          Text(
-                            _formatDuration(_duration),
-                            style: const TextStyle(fontSize: 12),
+                          if (_tracks.audio.length > 2)
+                            IconButton(
+                              icon: const Icon(Icons.audiotrack_outlined),
+                              tooltip: '音轨',
+                              onPressed: _showAudioPicker,
+                            ),
+                          if (_tracks.subtitle.length > 2 ||
+                              widget.item.subtitles.isNotEmpty)
+                            IconButton(
+                              icon: const Icon(Icons.subtitles_outlined),
+                              tooltip: '字幕',
+                              onPressed: _showSubtitlePicker,
+                            ),
+                          IconButton(
+                            icon: const Icon(
+                              Icons.cast_rounded,
+                              color: AppTheme.accent,
+                            ),
+                            tooltip: '投屏接力',
+                            onPressed: _handoffToCast,
                           ),
                         ],
                       ),
-                    ),
-                  ],
+                      const Spacer(),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          IconButton(
+                            iconSize: 36,
+                            icon: const Icon(Icons.replay_10_rounded),
+                            onPressed: () {
+                              final next =
+                                  _position - const Duration(seconds: 10);
+                              _player.seek(
+                                next < Duration.zero ? Duration.zero : next,
+                              );
+                            },
+                          ),
+                          const SizedBox(width: 24),
+                          IconButton(
+                            iconSize: 56,
+                            icon: Icon(
+                              _playing
+                                  ? Icons.pause_circle_filled_rounded
+                                  : Icons.play_circle_filled_rounded,
+                              color: AppTheme.accent,
+                            ),
+                            onPressed: _player.playOrPause,
+                          ),
+                          const SizedBox(width: 24),
+                          IconButton(
+                            iconSize: 36,
+                            icon: const Icon(Icons.forward_30_rounded),
+                            onPressed: () {
+                              final next =
+                                  _position + const Duration(seconds: 30);
+                              _player.seek(next);
+                            },
+                          ),
+                        ],
+                      ),
+                      const Spacer(),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                        child: Row(
+                          children: [
+                            Text(
+                              _formatDuration(_position),
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            Expanded(
+                              child: Slider(
+                                value: _duration.inMilliseconds > 0
+                                    ? _position.inMilliseconds
+                                        .clamp(0, _duration.inMilliseconds)
+                                        .toDouble()
+                                    : 0,
+                                max: _duration.inMilliseconds > 0
+                                    ? _duration.inMilliseconds.toDouble()
+                                    : 1,
+                                activeColor: AppTheme.accent,
+                                onChanged: (v) {
+                                  _player.seek(
+                                    Duration(milliseconds: v.toInt()),
+                                  );
+                                },
+                              ),
+                            ),
+                            Text(
+                              _formatDuration(_duration),
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );

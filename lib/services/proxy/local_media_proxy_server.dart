@@ -61,6 +61,11 @@ class _ProxySession {
   Uri? cachedDirectUri;
   DateTime? cachedAt;
   String? hlsOutputDir;
+
+  /// Connections this session opened towards the upstream WebDAV server.
+  /// Tracked so [LocalMediaProxyServer.unregisterSession] can tear them down
+  /// instead of leaving a request half-open after the player page is closed.
+  final Set<HttpClient> upstreamClients = {};
 }
 
 class LocalMediaProxyServer {
@@ -145,6 +150,24 @@ class LocalMediaProxyServer {
     return ip.startsWith('192.168.') ||
         ip.startsWith('10.') ||
         RegExp(r'^172\.(1[6-9]|2\d|3[0-1])\.').hasMatch(ip);
+  }
+
+  /// Releases a token created by [registerMedia] and closes whatever upstream
+  /// connection is still being held open for it.
+  ///
+  /// Leaving sessions behind keeps the upstream WebDAV transfer and its worker
+  /// alive after the player page is gone, which is exactly what shows up as
+  /// "sound keeps playing after I left". Sessions created by the cast path are
+  /// released by the cast manager, so removing an unknown token is a no-op.
+  void unregisterSession(String token) {
+    final session = _sessions.remove(token);
+    if (session == null) return;
+    for (final client in session.upstreamClients) {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+    }
+    session.upstreamClients.clear();
   }
 
   Future<RegisteredCastMedia> registerMedia({
@@ -252,6 +275,7 @@ class LocalMediaProxyServer {
     if (session.source.allowInsecureTls) {
       client.badCertificateCallback = (cert, host, port) => true;
     }
+    session.upstreamClients.add(client);
 
     try {
       final davClient = WebDavClient(
@@ -347,6 +371,7 @@ class LocalMediaProxyServer {
         await upstreamResp.pipe(response);
       }
     } finally {
+      session.upstreamClients.remove(client);
       client.close();
     }
   }
