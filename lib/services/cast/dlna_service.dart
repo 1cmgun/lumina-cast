@@ -651,18 +651,31 @@ class SsdpDiscoveryService {
       }
     }
 
-    // 宽松回退：投屏器描述里可能缺少标准 service 结构，或 serviceType 只是
-    // 简写 / 大小写不规范，标准两轮扫描都会漏掉。此时退一步取任意一个
-    // controlURL，只要能发 SOAP 就有机会投屏成功（失败时由 SOAP 响应报错）。
+    // 宽松回退：部分投屏器把 AVTransport 的 service 写成非标准 form，
+    // 导致上面几轮都漏掉。这里只对「描述里带渲染器 / 播放服务线索」的设备
+    // 做最后一次兜底，避免把 ContentDirectory 这类纯媒体服务器误当成可投屏
+    // 的渲染器（旧测试 `does not list a UPnP media server without
+    // AVTransport` 守护的正是这一点）。
     if (avTransportControlUrl == null) {
-      final loose = doc.descendants
+      final descText = doc.descendants
           .whereType<XmlElement>()
-          .where((e) => e.name.local == 'controlURL')
-          .firstOrNull
-          ?.innerText
-          .trim();
-      if (loose != null && loose.isNotEmpty) {
-        avTransportControlUrl = baseUri.resolve(loose).toString();
+          .where((e) =>
+              e.name.local == 'serviceType' || e.name.local == 'deviceType')
+          .map((e) => e.innerText.toLowerCase())
+          .join(' ');
+      final looksLikeRenderer = descText.contains('mediarenderer') ||
+          descText.contains('avtransport') ||
+          descText.contains('renderingcontrol');
+      if (looksLikeRenderer) {
+        final loose = doc.descendants
+            .whereType<XmlElement>()
+            .where((e) => e.name.local == 'controlURL')
+            .firstOrNull
+            ?.innerText
+            .trim();
+        if (loose != null && loose.isNotEmpty) {
+          avTransportControlUrl = baseUri.resolve(loose).toString();
+        }
       }
     }
 

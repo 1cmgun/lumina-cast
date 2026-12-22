@@ -296,7 +296,10 @@ Dialogue: 0,0:00:10.50,0:00:13.25,Default,,0,0,0,,{\\pos(100,200)}第一行\\N�
     });
 
     test('falls back to any controlURL when serviceType is non-standard', () {
+      // 极光快投这类投屏器的描述里 serviceType 是简写/非标准，但设备本身
+      // 仍是渲染器（deviceType 含 MediaRenderer）。宽松回退只应在这个前提下生效。
       const xml = '<root><device>'
+          '<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>'
           '<friendlyName>极光快投</friendlyName>'
           '<serviceList><service>'
           '<controlURL>/avtransport/control</controlURL>'
