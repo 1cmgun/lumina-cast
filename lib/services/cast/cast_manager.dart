@@ -87,10 +87,11 @@ class CastManager extends Notifier<CastSessionState> {
     dev ??= await _ssdp.probeHostByUnicast(locationUrl);
     if (dev == null) return null;
 
+    final CastDevice resolved = dev;
     final current = ref.read(discoveredDevicesProvider);
     final updated = [
-      ...current.where((d) => d.id != dev.id),
-      dev,
+      ...current.where((d) => d.id != resolved.id),
+      resolved,
     ];
     ref.read(discoveredDevicesProvider.notifier).state = updated;
     return dev;
