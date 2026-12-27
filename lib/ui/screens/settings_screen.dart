@@ -184,32 +184,39 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Future<void> _saveTmdbKey() async {
+    if (_validating) return;
     setState(() => _validating = true);
     final key = _tmdbController.text.trim();
     final db = ref.read(databaseServiceProvider);
     final tmdb = ref.read(tmdbServiceProvider);
-    // Save the base URL first so validation hits the mirror.
-    await db.saveTmdbBaseUrl(_tmdbBaseUrlController.text);
-    tmdb.invalidateKey();
-    final check = await tmdb.checkCredentials(key);
-    if (key.isEmpty) {
-      // Clearing the field removes the saved key.
-      await db.saveTmdbApiKey('');
-    } else {
-      // Persist the key even when TMDB cannot be reached right now: input is
-      // expensive on a TV remote and the user may be offline or behind a
-      // firewall. Validation only decides what the toast says, not whether
-      // the key is kept.
+    String? error;
+    CredentialCheck? check;
+    try {
+      // Save the base URL first so validation hits the mirror.
+      await db.saveTmdbBaseUrl(_tmdbBaseUrlController.text);
+      tmdb.invalidateKey();
+      // Persist the key *before* probing TMDB. Typing a key on a TV remote is
+      // painful and the network may be blocked or offline; a failed probe
+      // must never throw the key away. Validation only decides what the toast
+      // says, not whether the key is kept. An empty field clears the key.
       await db.saveTmdbApiKey(key);
+      tmdb.invalidateKey();
+      check = await tmdb.checkCredentials(key);
+    } catch (e) {
+      error = e.toString();
+    } finally {
+      if (mounted) setState(() => _validating = false);
     }
-    tmdb.invalidateKey();
     if (!mounted) return;
-    setState(() => _validating = false);
-    final message = key.isEmpty ? '已清空 TMDB Key' : _tmdbCheckMessage(check);
+    final message = error != null
+        ? '保存失败：$error'
+        : key.isEmpty
+            ? '已清空 TMDB Key'
+            : _tmdbCheckMessage(check!);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
-        action: key.isEmpty || check.ok
+        action: error != null || key.isEmpty || check == null || check.ok
             ? null
             : SnackBarAction(
                 label: '查看说明',
