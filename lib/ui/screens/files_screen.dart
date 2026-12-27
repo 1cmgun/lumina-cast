@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../app/shell_back.dart';
 import '../../app/theme.dart';
 import '../../core/constants.dart';
 import '../../models/media_item.dart';
@@ -28,6 +29,31 @@ class _FilesScreenState extends ConsumerState<FilesScreen> {
   bool _loading = false;
   String? _error;
 
+  /// Stable tear-off so the registry can tell this page's handler apart from
+  /// a rebuilt one.
+  late final bool Function() _shellBackHandler = _handleShellBack;
+
+  @override
+  void initState() {
+    super.initState();
+    ShellBackInterceptors.register(_shellBackHandler);
+  }
+
+  @override
+  void dispose() {
+    ShellBackInterceptors.unregister(_shellBackHandler);
+    super.dispose();
+  }
+
+  /// The file browser keeps its own in-page history (source -> folder ->
+  /// subfolder). The shell asks this first on a back gesture so one press
+  /// steps back one level here instead of switching tabs or leaving the app.
+  bool _handleShellBack() {
+    if (_selectedSource == null) return false;
+    _goBack();
+    return true;
+  }
+
   Future<void> _openSource(WebDavSource source) async {
     _selectedSource = source;
     _currentPath = source.normalizedRootPath;
@@ -45,7 +71,8 @@ class _FilesScreenState extends ConsumerState<FilesScreen> {
       _error = null;
     });
 
-    final pwd = await ref.read(databaseServiceProvider).getSourcePassword(source.id);
+    final pwd =
+        await ref.read(databaseServiceProvider).getSourcePassword(source.id);
     final client = WebDavClient(source: source, password: pwd);
     try {
       final list = await client.listDirectory(_currentPath);
@@ -130,18 +157,7 @@ class _FilesScreenState extends ConsumerState<FilesScreen> {
   Widget build(BuildContext context) {
     final sourcesAsync = ref.watch(sourcesProvider);
 
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, result) {
-        if (didPop) return;
-        // The file browser keeps its own in-page history (source -> folder
-        // -> subfolder). A back gesture should step back one level here
-        // first instead of leaving the tab/app.
-        if (_selectedSource != null) {
-          _goBack();
-        }
-      },
-      child: Scaffold(
+    return Scaffold(
       appBar: AppBar(
         leading: _selectedSource != null
             ? IconButton(
@@ -229,8 +245,8 @@ class _FilesScreenState extends ConsumerState<FilesScreen> {
                                 child: Text(
                                   '访问失败: $_error',
                                   textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                      color: Colors.redAccent),
+                                  style:
+                                      const TextStyle(color: Colors.redAccent),
                                 ),
                               ),
                             )
@@ -297,7 +313,6 @@ class _FilesScreenState extends ConsumerState<FilesScreen> {
                 ),
               ],
             ),
-      ),
     );
   }
 

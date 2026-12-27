@@ -10,6 +10,7 @@ import '../ui/screens/media_detail_screen.dart';
 import '../ui/screens/player_screen.dart';
 import '../ui/screens/settings_screen.dart';
 import '../ui/widgets/mini_cast_bar.dart';
+import 'shell_back.dart';
 
 /// Global keys let the app-level back handling reach the right navigator
 /// without a BuildContext.
@@ -149,31 +150,28 @@ class _AppShellState extends ConsumerState<_AppShell> {
     }
   }
 
-  /// System back on a tab root: return to the library first, then let the
-  /// framework exit the app from there. Previously the root route had nothing
-  /// to pop, so the very first back gesture anywhere in the shell quit the
-  /// app even when the user was on the Settings or Files tab.
-  void _handleRootBack() {
-    if (!_onTopTab) {
-      _goTab(0);
-      return;
-    }
-    // At the library root: hand the event to the framework. `maybePop` on a
-    // route with no pop handler lets Android finish the activity normally.
-    final navigator = rootNavigatorKey.currentState;
-    navigator?.maybePop();
+  /// System back on a tab root.
+  ///
+  /// The library tab is the app's home: `canPop` is true there, so the press
+  /// bubbles out to the framework and Android finishes the activity as usual.
+  /// On any other tab the press is held back here: first give the page's own
+  /// inner navigation a chance (the file browser stepping out of a folder),
+  /// then return to the library tab instead of quitting the app.
+  void _handleTabBack() {
+    if (ShellBackInterceptors.dispatch()) return;
+    _goTab(0);
   }
 
   @override
   Widget build(BuildContext context) {
     return PopScope(
-      canPop: false,
+      canPop: _onTopTab,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
         // This handler only runs when the shell itself is the top route:
         // any detail/player/remote page pushed above it has its own PopScope
         // and consumes the back gesture first.
-        _handleRootBack();
+        _handleTabBack();
       },
       child: Scaffold(
         body: Column(
