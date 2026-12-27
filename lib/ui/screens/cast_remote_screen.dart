@@ -1,6 +1,7 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../app/theme.dart';
 import '../../models/cast_device.dart';
@@ -43,6 +44,20 @@ class _CastRemoteScreenState extends ConsumerState<CastRemoteScreen> {
 
     return Scaffold(
       appBar: AppBar(
+        // Back must return to where the remote was opened from, not unwind
+        // the root navigator (which can drop the app).
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back_ios_new, size: 18),
+          tooltip: '返回',
+          onPressed: () {
+            final router = GoRouter.maybeOf(context);
+            if (router != null && router.canPop()) {
+              router.pop();
+            } else if (Navigator.of(context).canPop()) {
+              Navigator.of(context).pop();
+            }
+          },
+        ),
         title: Text(state.activeDevice?.name ?? '投屏遥控器'),
         actions: [
           if (state.activeDevice != null)

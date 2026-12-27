@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -56,6 +57,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   /// holding the key never starts two teardowns in parallel.
   bool _leaving = false;
 
+  /// Whether this page currently owns a back handler (PopScope enabled).
+  /// Controlled explicitly instead of relying on go_router internals.
+  bool _popEnabled = false;
+
   @override
   void initState() {
     super.initState();
@@ -68,6 +73,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       DeviceOrientation.portraitUp,
     ]);
     _initPlayback();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Register the back handler only while this page is the top-most route.
+    // A PopScope that stays `canPop:false` after this page is covered (for
+    // example by the system keyboard, which Flutter also reports as a pop)
+    // would swallow every later back gesture and trap the user forever.
+    //
+    // ModalRoute.isCurrentOf is an inherited value: it marks this widget
+    // dirty whenever another route is pushed on top of or removed from the
+    // player, so the PopScope below is rebuilt at the right time.
+    final onTop = ModalRoute.isCurrentOf(context) ?? true;
+    if (onTop != _popEnabled) {
+      // didChangeDependencies runs right before build, so the rebuild is
+      // guaranteed to pick up the new value.
+      _popEnabled = onTop;
+    }
   }
 
   Future<void> _initPlayback() async {
@@ -226,15 +250,29 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   /// twice is what used to send the app straight back to the home screen.
   Future<void> _handleBack() async {
     if (_leaving) return;
+    // If the page is covered (a sheet is open, the keyboard is up, a dialog is
+    // shown), the back gesture belongs to that overlay, not to the player.
+    // Tearing the player down here is what made "back" feel like it quit.
+    if (!_popEnabled) {
+      // Whatever sits on top (system keyboard, bottom sheet) owns this back
+      // event; PopScope itself is already open in that state so the
+      // framework pops it without reaching us.
+      return;
+    }
     _leaving = true;
     try {
       await _shutdownPlayback();
       if (!mounted) return;
-      // Pop one route only when this page is really on top of the stack.
-      // Trying to pop the root route is what exited the app.
-      final navigator = Navigator.of(context);
-      if (navigator.canPop()) {
-        navigator.pop();
+      // Leave through go_router's own stack. `Navigator.pop()` on a GoRouter
+      // page was fragile: depending on how the page was reached it could
+      // either drop the whole shell or pop nothing and leave the user staring
+      // at a dead player. `router.pop()` knows the real history.
+      final router = GoRouter.maybeOf(context);
+      if (router != null && router.canPop()) {
+        router.pop();
+      } else {
+        final navigator = Navigator.of(context);
+        if (navigator.canPop()) navigator.pop();
       }
     } finally {
       _leaving = false;
@@ -444,9 +482,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       // pop exactly one route. Letting the framework pop first leaves the
       // native player running for a moment, which is the "sound keeps playing
       // after I left" symptom.
-      canPop: false,
+      //
+      // `_popEnabled` is true only while this page is the top-most route: an
+      // always-on PopScope(canPop:false) also intercepts the keyboard's own
+      // "back to hide keyboard" event, so once the player sat underneath a
+      // system overlay nothing could pop it anymore.
+      canPop: !_popEnabled,
       onPopInvokedWithResult: (didPop, result) {
         if (!didPop) {
+          // Always goes through _handleBack: it re-checks that this page is
+          // the top route, so an event that arrives before the rebuild (the
+          // keyboard closing, a sheet dismissing) simply falls through to the
+          // framework's own pop instead of tearing the player down.
           _handleBack();
         }
       },

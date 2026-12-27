@@ -410,6 +410,46 @@ Dialogue: 0,0:00:10.50,0:00:13.25,Default,,0,0,0,,{\\pos(100,200)}第一行\\N�
       expect(ScrapeSourceModeLabel.fromId('nonsense'), ScrapeSourceMode.auto);
       expect(ScrapeSourceModeLabel.fromId(null), ScrapeSourceMode.auto);
     });
+
+    test('falls back to Bangumi when no TMDB key is configured', () {
+      // Auto mode routes a western-looking movie to TMDB first; without a
+      // key Bangumi must still run so the library is not left empty.
+      final order = ScrapeRouter.effectiveOrder(
+        mode: ScrapeSourceMode.auto,
+        title: 'Inception',
+        fileName: 'Inception.2010.2160p.mkv',
+        tmdbKeyConfigured: false,
+      );
+      expect(order, [MetadataProvider.bangumi]);
+    });
+
+    test('keeps the configured order when a TMDB key exists', () {
+      expect(
+        ScrapeRouter.effectiveOrder(
+          mode: ScrapeSourceMode.auto,
+          title: 'Inception',
+          fileName: 'Inception.2010.mkv',
+          tmdbKeyConfigured: true,
+        ),
+        [MetadataProvider.tmdb, MetadataProvider.bangumi],
+      );
+      expect(
+        ScrapeRouter.effectiveOrder(
+          mode: ScrapeSourceMode.bangumiOnly,
+          title: '进击的巨人',
+          tmdbKeyConfigured: false,
+        ),
+        [MetadataProvider.bangumi],
+      );
+      expect(
+        ScrapeRouter.effectiveOrder(
+          mode: ScrapeSourceMode.tmdbOnly,
+          title: 'Inception',
+          tmdbKeyConfigured: false,
+        ),
+        [MetadataProvider.bangumi],
+      );
+    });
   });
 
   group('TitleMatcher', () {

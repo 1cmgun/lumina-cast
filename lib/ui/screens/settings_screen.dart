@@ -171,6 +171,76 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
   }
 
+  String _tmdbCheckMessage(CredentialCheck check) {
+    if (check.ok) return 'Key 有效，已安全保存';
+    if (!check.reachable) {
+      return '已保存，但暂时连不上 TMDB（网络或自定义域名不可达），无法联网校验；'
+          '网络恢复后会自动生效';
+    }
+    if (check.statusCode == 404) {
+      return '已保存，但自定义域名返回 404，请检查域名是否带 /3 后缀';
+    }
+    return '已保存，但 TMDB 返回 ${check.statusCode ?? "错误"}：Key 可能无效或已失效';
+  }
+
+  Future<void> _saveTmdbKey() async {
+    setState(() => _validating = true);
+    final key = _tmdbController.text.trim();
+    final db = ref.read(databaseServiceProvider);
+    final tmdb = ref.read(tmdbServiceProvider);
+    // Save the base URL first so validation hits the mirror.
+    await db.saveTmdbBaseUrl(_tmdbBaseUrlController.text);
+    tmdb.invalidateKey();
+    final check = await tmdb.checkCredentials(key);
+    if (key.isEmpty) {
+      // Clearing the field removes the saved key.
+      await db.saveTmdbApiKey('');
+    } else {
+      // Persist the key even when TMDB cannot be reached right now: input is
+      // expensive on a TV remote and the user may be offline or behind a
+      // firewall. Validation only decides what the toast says, not whether
+      // the key is kept.
+      await db.saveTmdbApiKey(key);
+    }
+    tmdb.invalidateKey();
+    if (!mounted) return;
+    setState(() => _validating = false);
+    final message = key.isEmpty ? '已清空 TMDB Key' : _tmdbCheckMessage(check);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        action: key.isEmpty || check.ok
+            ? null
+            : SnackBarAction(
+                label: '查看说明',
+                onPressed: () {
+                  if (!mounted) return;
+                  showDialog<void>(
+                    context: context,
+                    builder: (ctx) => AlertDialog(
+                      backgroundColor: AppTheme.surface,
+                      title: const Text('关于 TMDB 验证'),
+                      content: const Text(
+                        'Key 已保存。\n\n'
+                        '· 如果提示连不上：多半是网络到不了 api.themoviedb.org，'
+                        '可在上方填写可用的镜像域名后再试。\n'
+                        '· 如果提示无效：Key 被 TMDB 拒绝（401），请确认复制的是 v3 auth key。\n'
+                        '· 没填 Key 也能用：刮削会自动改用 Bangumi，不会因为缺 Key 而整库刮不出来。',
+                      ),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(ctx),
+                          child: const Text('知道了'),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final sourcesAsync = ref.watch(sourcesProvider);
@@ -396,33 +466,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           Row(
             children: [
               FilledButton(
-                onPressed: _validating
-                    ? null
-                    : () async {
-                        setState(() => _validating = true);
-                        final key = _tmdbController.text.trim();
-                        final db = ref.read(databaseServiceProvider);
-                        final tmdb = ref.read(tmdbServiceProvider);
-                        // Save the base URL first so validation hits the mirror.
-                        await db.saveTmdbBaseUrl(_tmdbBaseUrlController.text);
-                        tmdb.invalidateKey();
-                        final ok = await tmdb.validateCredentials(key);
-                        if (ok) {
-                          await db.saveTmdbApiKey(key);
-                          tmdb.invalidateKey();
-                        }
-                        if (!mounted) return;
-                        setState(() => _validating = false);
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              ok
-                                  ? 'Key 有效，已安全保存'
-                                  : 'Key 无效或域名不可达，请检查后重试',
-                            ),
-                          ),
-                        );
-                      },
+                onPressed: _validating ? null : _saveTmdbKey,
                 child: Text(_validating ? '验证中...' : '保存并验证'),
               ),
               const SizedBox(width: 10),
@@ -511,8 +555,14 @@ class _LastScanReportCard extends ConsumerWidget {
           if (report.apiKeyMissing) ...[
             const SizedBox(height: 6),
             const Text(
-              '已选「仅 TMDB」但未配置 API Key，本次只扫描了文件、没有刮削海报。',
+              '已选「仅 TMDB」但未配置 API Key，本次已改用 Bangumi 刮削。',
               style: TextStyle(fontSize: 12, color: Colors.redAccent),
+            ),
+          ] else if (report.tmdbSkipped) ...[
+            const SizedBox(height: 6),
+            const Text(
+              '未配置 TMDB API Key，本次刮削只使用了 Bangumi；填上 Key 后可命中更多电影与欧美剧。',
+              style: TextStyle(fontSize: 12, color: AppTheme.accent),
             ),
           ],
           if (report.failures.isNotEmpty) ...[

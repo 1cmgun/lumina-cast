@@ -15,6 +15,22 @@ class MediaDetailScreen extends ConsumerWidget {
 
   final MediaItem item;
 
+  /// Closes the detail page through the router it was opened with.
+  ///
+  /// A plain `Navigator.pop` is not reliable here: `/detail` is a top-level
+  /// go_router page, and popping the root navigator can unwind the whole
+  /// stack (the app's only route), which drops the user straight out of the
+  /// app instead of back to the poster wall.
+  static void _close(BuildContext context) {
+    final router = GoRouter.maybeOf(context);
+    if (router != null && router.canPop()) {
+      router.pop();
+      return;
+    }
+    final navigator = Navigator.of(context);
+    if (navigator.canPop()) navigator.pop();
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final allMedia = ref.watch(mediaItemsProvider).valueOrNull ?? [];
@@ -47,6 +63,14 @@ class MediaDetailScreen extends ConsumerWidget {
           SliverAppBar(
             expandedHeight: 280,
             pinned: true,
+            // Explicit leading so the back button goes through go_router
+            // instead of a raw Navigator.pop on the root navigator (which
+            // can unwind the whole stack and drop the user out of the app).
+            leading: IconButton(
+              icon: const Icon(Icons.arrow_back_ios_new, size: 18),
+              tooltip: '返回',
+              onPressed: () => _close(context),
+            ),
             actions: [
               IconButton(
                 tooltip: '重新匹配',

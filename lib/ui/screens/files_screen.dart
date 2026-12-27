@@ -130,7 +130,18 @@ class _FilesScreenState extends ConsumerState<FilesScreen> {
   Widget build(BuildContext context) {
     final sourcesAsync = ref.watch(sourcesProvider);
 
-    return Scaffold(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) return;
+        // The file browser keeps its own in-page history (source -> folder
+        // -> subfolder). A back gesture should step back one level here
+        // first instead of leaving the tab/app.
+        if (_selectedSource != null) {
+          _goBack();
+        }
+      },
+      child: Scaffold(
       appBar: AppBar(
         leading: _selectedSource != null
             ? IconButton(
@@ -286,6 +297,7 @@ class _FilesScreenState extends ConsumerState<FilesScreen> {
                 ),
               ],
             ),
+      ),
     );
   }
 

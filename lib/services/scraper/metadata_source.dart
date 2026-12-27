@@ -236,4 +236,26 @@ class ScrapeRouter {
         return const [MetadataProvider.tmdb, MetadataProvider.bangumi];
     }
   }
+
+  /// Same order as [orderFor], minus providers that cannot run right now.
+  ///
+  /// TMDB needs an API key; when it is missing the user still wants Bangumi
+  /// to work, even in the default "auto" mode (which routes western-looking
+  /// filenames to TMDB first) or when they explicitly picked TMDB-only
+  /// without a key. Otherwise every file would fail and the library would
+  /// stay empty.
+  static List<MetadataProvider> effectiveOrder({
+    required ScrapeSourceMode mode,
+    required String title,
+    String? fileName,
+    required bool tmdbKeyConfigured,
+  }) {
+    final order = orderFor(mode: mode, title: title, fileName: fileName);
+    if (tmdbKeyConfigured) return order;
+    final usable =
+        order.where((provider) => provider != MetadataProvider.tmdb).toList();
+    // With no TMDB key, Bangumi is the only source that can still produce
+    // metadata, whatever mode was selected.
+    return usable.isEmpty ? const [MetadataProvider.bangumi] : usable;
+  }
 }

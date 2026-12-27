@@ -84,6 +84,22 @@ class _ConcurrencyLimiter {
   }
 }
 
+/// Outcome of a TMDB credential probe.
+///
+/// [reachable] is false when the request never got a usable HTTP response
+/// (timeout / DNS / TLS); [ok] is true only when TMDB accepted the key.
+class CredentialCheck {
+  const CredentialCheck({
+    required this.ok,
+    required this.reachable,
+    this.statusCode,
+  });
+
+  final bool ok;
+  final bool reachable;
+  final int? statusCode;
+}
+
 class TmdbService implements MetadataSource {
   TmdbService(this._db);
 
@@ -134,20 +150,43 @@ class TmdbService implements MetadataSource {
     _cachedBaseUrl = null;
   }
 
-  /// Verifies an API key against a cheap endpoint.
   @override
-  Future<bool> validateCredentials(String apiKey) async {
+  Future<bool> validateCredentials(String apiKey) async =>
+      (await checkCredentials(apiKey)).reachable;
+
+  /// Checks an API key while telling "the key is wrong" (401/403, or the
+  /// endpoint answered with an error body) apart from "could not reach TMDB"
+  /// (timeout, DNS, TLS, a mirror that is down). The two need different
+  /// messages in the UI: a network failure is not the user's typing.
+  Future<CredentialCheck> checkCredentials(String apiKey) async {
     final trimmed = apiKey.trim();
-    if (trimmed.isEmpty) return false;
+    if (trimmed.isEmpty) {
+      return const CredentialCheck(ok: false, reachable: true);
+    }
     try {
       final base = await _baseUrl();
       final uri = Uri.parse('$base/configuration')
           .replace(queryParameters: {'api_key': trimmed});
       final resp =
           await _client.get(uri).timeout(const Duration(seconds: 10));
-      return resp.statusCode == 200;
+      if (resp.statusCode == 200) {
+        return const CredentialCheck(ok: true, reachable: true);
+      }
+      if (resp.statusCode == 401 || resp.statusCode == 403) {
+        return CredentialCheck(
+          ok: false,
+          reachable: true,
+          statusCode: resp.statusCode,
+        );
+      }
+      // 404 / 5xx on a mirror usually means the mirror is broken, not the key.
+      return CredentialCheck(
+        ok: false,
+        reachable: resp.statusCode == 404,
+        statusCode: resp.statusCode,
+      );
     } catch (_) {
-      return false;
+      return const CredentialCheck(ok: false, reachable: false);
     }
   }
 
@@ -739,6 +778,7 @@ class SyncReport {
     this.failures = const [],
     this.elapsed = Duration.zero,
     this.apiKeyMissing = false,
+    this.tmdbSkipped = false,
   });
 
   final String sourceName;
@@ -750,6 +790,10 @@ class SyncReport {
   final List<SyncFailure> failures;
   final Duration elapsed;
   final bool apiKeyMissing;
+
+  /// True when TMDB was wanted but skipped because no API key is saved, so
+  /// the scan fell back to Bangumi only.
+  final bool tmdbSkipped;
 
   String get summary {
     if (total == 0) return '$sourceName：没有找到视频文件';
@@ -775,6 +819,7 @@ class SyncReport {
       failures: [...failures, ...other.failures],
       elapsed: elapsed + other.elapsed,
       apiKeyMissing: apiKeyMissing || other.apiKeyMissing,
+      tmdbSkipped: tmdbSkipped || other.tmdbSkipped,
     );
   }
 }
@@ -914,21 +959,17 @@ class LibrarySyncService {
           updatedAt: DateTime.now(),
         );
 
-        // Work out which providers to try, in order, for this file.
-        final order = ScrapeRouter.orderFor(
+        // Work out which providers to try, in order, for this file. When no
+        // TMDB key is saved the order falls back to Bangumi so a missing key
+        // never leaves the library without any metadata at all.
+        final usable = ScrapeRouter.effectiveOrder(
           mode: mode,
           title: parsed.queryTitle,
           fileName: d.video.name,
+          tmdbKeyConfigured: tmdbKey.isNotEmpty,
         );
-        final usable = <MetadataProvider>[];
-        for (final provider in order) {
-          if (provider == MetadataProvider.tmdb && tmdbKey.isEmpty) continue;
-          usable.add(provider);
-        }
 
         if (usable.isEmpty) {
-          // Nothing can run: TMDB-only mode without a key, or auto mode where
-          // the only routed provider is an unconfigured TMDB.
           items.add(base);
           failed++;
           continue;
@@ -986,6 +1027,7 @@ class LibrarySyncService {
         failures: failures,
         elapsed: stopwatch.elapsed,
         apiKeyMissing: mode == ScrapeSourceMode.tmdbOnly && tmdbKey.isEmpty,
+        tmdbSkipped: tmdbKey.isEmpty && mode != ScrapeSourceMode.bangumiOnly,
       );
     } finally {
       client.close();
