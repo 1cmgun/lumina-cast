@@ -75,6 +75,13 @@ class DlnaDiscoveryReport {
           '或路由器开启了 AP 隔离 / 访客网络';
     }
     if (descriptionFailures > 0 && nonRendererDescriptions == 0) {
+      // 区分「地址本身坏了」和「地址没错但读不到」：前者多是设备在 LOCATION
+      // 里塞了不可见字符或缺 http://，把提示写得准确一点，免得用户去查端口。
+      final badUrls = errors.where((e) => e.contains('地址无法解析')).length;
+      if (badUrls > 0 && badUrls >= descriptionFailures) {
+        return '收到 $rawLocationsCount 个设备描述地址，但地址格式异常无法解析'
+            '（设备返回的 LOCATION 带不可见字符或缺少 http://）';
+      }
       return '收到 $rawLocationsCount 个设备描述地址，但全部读取失败（端口被拦或需要鉴权）';
     }
     if (nonRendererDescriptions > 0) {
@@ -97,6 +104,41 @@ class SsdpDiscoveryService {
     'urn:schemas-upnp-org:device:MediaRenderer:1',
     'urn:schemas-upnp-org:service:AVTransport:1',
   ];
+
+  /// Characters that show up inside SSDP `LOCATION` values on some TVs and
+  /// cast dongles but never belong in a URL: BOM, zero-width space/joiners,
+  /// NBSP, full-width space, soft hyphen and control characters. They are
+  /// invisible in logs, yet `Uri.parse` rejects the address with
+  /// "Scheme not starting with alphabetic character", which made every
+  /// discovered device unreadable.
+  static final RegExp _junkChars = RegExp(
+    r'[\u0000-\u001F\u007F-\u009F\u00A0\u00AD\u1680\u2000-\u200F'
+    r'\u2028-\u202F\u205F\u2060\u3000\uFEFF]',
+  );
+
+  /// Cleans a raw `LOCATION` value and makes sure it carries a scheme.
+  static String sanitizeLocationUrl(String raw) {
+    var s = raw.replaceAll(_junkChars, '').trim();
+    if (s.isEmpty) return '';
+    if (s.startsWith('//')) return 'http:$s';
+    if (!s.contains('://')) return 'http://$s';
+    return s;
+  }
+
+  /// Escapes non-printable characters so a bad address is readable in the
+  /// diagnostics list instead of looking fine and failing mysteriously.
+  static String escapeForDiagnostics(String raw) {
+    final out = StringBuffer();
+    for (final rune in raw.runes) {
+      if (rune < 0x20 || rune == 0x7F || rune > 0x7E) {
+        out.write('\\u');
+        out.write(rune.toRadixString(16).toUpperCase().padLeft(4, '0'));
+      } else {
+        out.writeCharCode(rune);
+      }
+    }
+    return out.toString();
+  }
 
   Future<List<CastDevice>> discover({
     Duration timeout = const Duration(seconds: 4),
@@ -177,11 +219,8 @@ class SsdpDiscoveryService {
   }
 
   Future<CastDevice?> probeLocationUrl(String rawUrl) async {
-    var trimmed = rawUrl.trim();
+    final trimmed = sanitizeLocationUrl(rawUrl);
     if (trimmed.isEmpty) return null;
-    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
-      trimmed = 'http://$trimmed';
-    }
     return _fetchDeviceDescription(trimmed);
   }
 
@@ -196,7 +235,7 @@ class SsdpDiscoveryService {
       );
       if (raw == null) return null;
       final locs = (raw['locations'] as List<dynamic>? ?? const [])
-          .map((e) => e.toString())
+          .map((e) => sanitizeLocationUrl(e.toString()))
           .where((e) => e.isNotEmpty)
           .toList();
       for (final loc in locs) {
@@ -222,7 +261,7 @@ class SsdpDiscoveryService {
       );
       if (raw == null) return const _NativeSsdpResult();
       final locs = (raw['locations'] as List<dynamic>? ?? const [])
-          .map((e) => e.toString())
+          .map((e) => sanitizeLocationUrl(e.toString()))
           .where((e) => e.isNotEmpty)
           .toList();
       final errs = (raw['errors'] as List<dynamic>? ?? const [])
@@ -280,7 +319,8 @@ class SsdpDiscoveryService {
               final msg = utf8.decode(dg.data, allowMalformed: true);
               final location = extractHeader(msg, 'LOCATION');
               if (location != null && location.isNotEmpty) {
-                locations.add(location);
+                final cleaned = sanitizeLocationUrl(location);
+                if (cleaned.isNotEmpty) locations.add(cleaned);
               }
             }
           }, onError: (Object err) {
@@ -381,7 +421,8 @@ class SsdpDiscoveryService {
         final location = extractHeader(msg, 'LOCATION');
         if (location != null && location.isNotEmpty) {
           packets++;
-          locations.add(location);
+          final cleaned = sanitizeLocationUrl(location);
+          if (cleaned.isNotEmpty) locations.add(cleaned);
         }
       }, onError: (Object err) {
         errorsOut.add('unicast: $err');
@@ -490,8 +531,15 @@ class SsdpDiscoveryService {
     String locationUrl, {
     List<String>? errorsOut,
   }) async {
+    final cleaned = sanitizeLocationUrl(locationUrl);
+    final uri = cleaned.isEmpty ? null : Uri.tryParse(cleaned);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      errorsOut?.add(
+        'desc(${escapeForDiagnostics(locationUrl)}) 地址无法解析',
+      );
+      return null;
+    }
     try {
-      final uri = Uri.parse(locationUrl);
       final resp = await http.get(uri).timeout(const Duration(seconds: 4));
       if (resp.statusCode != 200) {
         errorsOut?.add('desc(${uri.host}) HTTP ${resp.statusCode}');
@@ -505,7 +553,7 @@ class SsdpDiscoveryService {
       }
       return parseDeviceDescriptionXml(xmlText, uri);
     } catch (e) {
-      errorsOut?.add('desc($locationUrl): $e');
+      errorsOut?.add('desc($cleaned): $e');
       return null;
     }
   }

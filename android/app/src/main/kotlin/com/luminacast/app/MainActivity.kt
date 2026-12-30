@@ -395,11 +395,34 @@ class MainActivity : FlutterActivity() {
             if (idx <= 0) continue
             val key = line.substring(0, idx).trim()
             if (key.equals("LOCATION", ignoreCase = true)) {
-                val value = line.substring(idx + 1).trim()
+                val value = sanitizeLocation(line.substring(idx + 1))
                 if (value.isNotEmpty()) return value
             }
         }
         return null
+    }
+
+    /**
+     * 部分电视/投屏器会在 LOCATION 里夹带 BOM、零宽空格、NBSP 等不可见字符
+     * （Kotlin 的 trim() 不认 NBSP），Dart 侧 Uri.parse 会直接报
+     * "Scheme not starting with alphabetic character" 导致设备读不出来。
+     * 这里先去掉这些字符，并在缺少 scheme 时补上 http://。
+     */
+    private fun sanitizeLocation(raw: String): String {
+        val sb = StringBuilder()
+        for (ch in raw) {
+            val code = ch.code
+            val junk = code <= 0x20 || code == 0x7F || code in 0x80..0xA0 ||
+                code == 0xAD || code == 0x1680 || code in 0x2000..0x200F ||
+                code in 0x2028..0x202F || code == 0x205F || code == 0x2060 ||
+                code == 0x3000 || code == 0xFEFF
+            if (!junk) sb.append(ch)
+        }
+        val s = sb.toString().trim()
+        if (s.isEmpty()) return ""
+        if (s.startsWith("//")) return "http:$s"
+        if (!s.contains("://")) return "http://$s"
+        return s
     }
 
     override fun onDestroy() {

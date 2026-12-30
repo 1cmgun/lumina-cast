@@ -359,6 +359,45 @@ Dialogue: 0,0:00:10.50,0:00:13.25,Default,,0,0,0,,{\\pos(100,200)}第一行\\N�
       );
       expect(noAv.describeOutcome(), contains('AVTransport'));
     });
+
+    test('sanitizes invisible characters in LOCATION before parsing', () {
+      // 部分电视/投屏器在 LOCATION 前夹了零宽空格、BOM、NBSP，Uri.parse
+      // 会报 "Scheme not starting with alphabetic character"。
+      const dirty = '\u200B\uFEFF\u00A0http://192.168.123.174:49152/description.xml';
+      final cleaned = SsdpDiscoveryService.sanitizeLocationUrl(dirty);
+      expect(cleaned, 'http://192.168.123.174:49152/description.xml');
+      final uri = Uri.parse(cleaned);
+      expect(uri.host, '192.168.123.174');
+      expect(uri.port, 49152);
+      expect(uri.path, '/description.xml');
+
+      // 缺少 scheme 时补 http://，//host 形式补 http:
+      expect(
+        SsdpDiscoveryService.sanitizeLocationUrl('192.168.1.9:49152/description.xml'),
+        'http://192.168.1.9:49152/description.xml',
+      );
+      expect(
+        SsdpDiscoveryService.sanitizeLocationUrl('//192.168.1.9:49152/description.xml'),
+        'http://192.168.1.9:49152/description.xml',
+      );
+      expect(SsdpDiscoveryService.sanitizeLocationUrl('  \u200B '), '');
+    });
+
+    test('outcome text blames a malformed LOCATION when parsing failed', () {
+      const report = DlnaDiscoveryReport(
+        devices: [],
+        localIps: ['192.168.123.79'],
+        rawLocationsCount: 2,
+        nativePacketCount: 43,
+        lockAcquired: true,
+        descriptionFailures: 2,
+        errors: [
+          'desc(\\u200Bhttp://192.168.123.174:49152/description.xml) 地址无法解析',
+          'desc(\\uFEFFhttp://192.168.123.175:49152/description.xml) 地址无法解析',
+        ],
+      );
+      expect(report.describeOutcome(), contains('地址格式异常'));
+    });
   });
   group('ScrapeRouter', () {
     test('routes anime titles to Bangumi first in auto mode', () {
