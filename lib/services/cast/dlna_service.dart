@@ -20,6 +20,45 @@ class DlnaPositionInfo {
   final Duration duration;
 }
 
+/// What one discovered description URL actually returned, kept so the
+/// in-app diagnostics sheet can show the raw answer of every device.
+///
+/// Without this, "描述读取失败 / 无播放服务" only tells the user a count;
+/// seeing the device's own service list is what makes a screenshot enough
+/// to diagnose a receiver without touching its network.
+class DlnaDescriptionProbe {
+  const DlnaDescriptionProbe({
+    required this.location,
+    this.device,
+    this.error,
+    this.friendlyName,
+    this.deviceType,
+    this.services = const [],
+    this.rawSnippet = '',
+  });
+
+  final String location;
+  final CastDevice? device;
+  final String? error;
+  final String? friendlyName;
+  final String? deviceType;
+
+  /// `serviceType -> controlURL` pairs exactly as written in the XML.
+  final List<String> services;
+  final String rawSnippet;
+
+  bool get ok => device != null;
+}
+
+/// Filled by [SsdpDiscoveryService.parseDeviceDescriptionXml] even when the
+/// description is rejected (no AVTransport), so the probe can still show what
+/// the device advertises.
+class DescriptionInfo {
+  String? friendlyName;
+  String? deviceType;
+  final List<String> services = <String>[];
+}
+
 class DlnaDiscoveryReport {
   const DlnaDiscoveryReport({
     required this.devices,
@@ -32,6 +71,7 @@ class DlnaDiscoveryReport {
     this.unicastPackets = 0,
     this.unicastDisabled = true,
     this.errors = const [],
+    this.probes = const [],
   });
 
   final List<CastDevice> devices;
@@ -46,6 +86,9 @@ class DlnaDiscoveryReport {
   /// 单播扫描是否被跳过（iOS、已发现设备或未拿到局域网 IP 时为 true）。
   final bool unicastDisabled;
   final List<String> errors;
+
+  /// 每个描述地址的读取结果（含原始服务列表与 XML 片段），供「描述详情」展示。
+  final List<DlnaDescriptionProbe> probes;
 
   String toSummaryString() {
     final ipText = localIps.isEmpty ? '无局域网IP' : localIps.join(', ');
@@ -214,16 +257,22 @@ class SsdpDiscoveryService {
     final devices = <CastDevice>[];
     final seenIds = <String>{};
     final descriptionErrors = <String>[];
+    final probes = <DlnaDescriptionProbe>[];
     var withPlaybackService = 0;
 
-    await Future.wait(
+    final probed = await Future.wait(
       locations.map((loc) async {
-        final dev = await _fetchDeviceDescription(loc, errorsOut: descriptionErrors);
-        if (dev == null) return;
-        withPlaybackService++;
-        if (seenIds.add(dev.id)) devices.add(dev);
+        final probe = await _fetchDescriptionProbe(loc, errorsOut: descriptionErrors);
+        return probe;
       }),
     );
+    for (final probe in probed) {
+      probes.add(probe);
+      final dev = probe.device;
+      if (dev == null) continue;
+      withPlaybackService++;
+      if (seenIds.add(dev.id)) devices.add(dev);
+    }
     errors.addAll(descriptionErrors);
 
     return DlnaDiscoveryReport(
@@ -237,6 +286,7 @@ class SsdpDiscoveryService {
       unicastDisabled: unicast.disabled,
       lockAcquired: lockAcquired,
       errors: errors,
+      probes: probes,
     );
   }
 
@@ -553,36 +603,118 @@ class SsdpDiscoveryService {
     String locationUrl, {
     List<String>? errorsOut,
   }) async {
+    final probe = await _fetchDescriptionProbe(locationUrl, errorsOut: errorsOut);
+    return probe.device;
+  }
+
+  /// Reads one description URL and keeps everything the device answered
+  /// (friendlyName / deviceType / raw service list / escaped XML snippet),
+  /// so the diagnostics sheet can show what actually came back instead of
+  /// only a failure count.
+  Future<DlnaDescriptionProbe> _fetchDescriptionProbe(
+    String locationUrl, {
+    List<String>? errorsOut,
+  }) async {
     final cleaned = sanitizeLocationUrl(locationUrl);
     final uri = cleaned.isEmpty ? null : Uri.tryParse(cleaned);
     if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
-      errorsOut?.add(
-        'desc(${escapeForDiagnostics(locationUrl)}) 地址无法解析',
-      );
-      return null;
+      final err = 'desc(${escapeForDiagnostics(locationUrl)}) 地址无法解析';
+      errorsOut?.add(err);
+      return DlnaDescriptionProbe(location: locationUrl, error: err);
     }
+    final String xmlText;
     try {
       final resp = await http.get(uri).timeout(const Duration(seconds: 4));
       if (resp.statusCode != 200) {
-        errorsOut?.add('desc(${uri.host}) HTTP ${resp.statusCode}');
-        return null;
+        final err = 'desc(${uri.host}) HTTP ${resp.statusCode}';
+        errorsOut?.add(err);
+        return DlnaDescriptionProbe(
+          location: cleaned,
+          error: err,
+          rawSnippet: _visibleSnippet(
+            utf8.decode(resp.bodyBytes, allowMalformed: true),
+          ),
+        );
       }
-
-      final xmlText = utf8.decode(resp.bodyBytes, allowMalformed: true);
+      xmlText = utf8.decode(resp.bodyBytes, allowMalformed: true);
       if (xmlText.trim().isEmpty) {
-        errorsOut?.add('desc(${uri.host}) empty response');
-        return null;
-      }
-      try {
-        return parseDeviceDescriptionXml(xmlText, uri);
-      } on FormatException catch (e) {
-        errorsOut?.add('desc(${uri.host}) 描述解析失败: ${e.message}');
-        return null;
+        const err = 'desc(${uri.host}) empty response';
+        errorsOut?.add(err);
+        return DlnaDescriptionProbe(location: cleaned, error: err);
       }
     } catch (e) {
-      errorsOut?.add('desc($cleaned): $e');
-      return null;
+      final err = 'desc($cleaned): $e';
+      errorsOut?.add(err);
+      return DlnaDescriptionProbe(location: cleaned, error: err);
     }
+
+    final snippet = _visibleSnippet(xmlText);
+    final info = DescriptionInfo();
+    try {
+      final dev = parseDeviceDescriptionXml(xmlText, uri, infoOut: info);
+      if (dev == null) {
+        // 没有 AVTransport：不算读取失败（由 nonRendererDescriptions 统计），
+        // 但探针仍记下设备自己声明的服务，方便判断它到底是不是渲染器。
+        return DlnaDescriptionProbe(
+          location: cleaned,
+          error: 'desc(${uri.host}) 描述里没有 AVTransport 播放服务',
+          friendlyName: info.friendlyName,
+          deviceType: info.deviceType,
+          services: info.services,
+          rawSnippet: snippet,
+        );
+      }
+      return DlnaDescriptionProbe(
+        location: cleaned,
+        device: dev,
+        friendlyName: info.friendlyName,
+        deviceType: info.deviceType,
+        services: info.services,
+        rawSnippet: snippet,
+      );
+    } on FormatException catch (e) {
+      final err = 'desc(${uri.host}) 描述解析失败: ${e.message}';
+      errorsOut?.add(err);
+      return DlnaDescriptionProbe(
+        location: cleaned,
+        error: err,
+        friendlyName: info.friendlyName,
+        deviceType: info.deviceType,
+        services: info.services,
+        rawSnippet: snippet,
+      );
+    } catch (e) {
+      final err = 'desc(${uri.host}) 描述解析失败: $e';
+      errorsOut?.add(err);
+      return DlnaDescriptionProbe(
+        location: cleaned,
+        error: err,
+        friendlyName: info.friendlyName,
+        deviceType: info.deviceType,
+        services: info.services,
+        rawSnippet: snippet,
+      );
+    }
+  }
+
+  /// Keeps a description readable in a screenshot: printable characters
+  /// (including Chinese) stay as-is, invisible / control chars are turned
+  /// into `\uXXXX` escapes, and the text is truncated to a sane length.
+  static String _visibleSnippet(String raw, {int max = 1800}) {
+    final out = StringBuffer();
+    for (final rune in raw.runes) {
+      if (_junkChars.hasMatch(String.fromCharCode(rune))) {
+        out.write('\\u');
+        out.write(rune.toRadixString(16).toUpperCase().padLeft(4, '0'));
+      } else {
+        out.writeCharCode(rune);
+      }
+      if (out.length >= max) {
+        out.write('…');
+        break;
+      }
+    }
+    return out.toString().trim();
   }
 
   /// Resolves a `<controlURL>` value from a device description against the
@@ -619,7 +751,11 @@ class SsdpDiscoveryService {
     }
   }
 
-  static CastDevice? parseDeviceDescriptionXml(String rawXml, Uri locationUri) {
+  static CastDevice? parseDeviceDescriptionXml(
+    String rawXml,
+    Uri locationUri, {
+    DescriptionInfo? infoOut,
+  }) {
     // Strip UTF-8 BOM and leading whitespace/control chars.
     var cleaned = rawXml.replaceFirst('\uFEFF', '').trimLeft();
     final firstBracket = cleaned.indexOf('<');
@@ -632,6 +768,47 @@ class SsdpDiscoveryService {
     if (doc.rootElement.name.local != 'root' ||
         !doc.rootElement.childElements.any((e) => e.name.local == 'device')) {
       throw const FormatException('Not a UPnP device description');
+    }
+
+    // 先把设备自己声明的身份和服务原样记录下来：即便后面判定"没有 AVTransport"
+    // 而返回 null，诊断面板也能看到它到底广播了哪些服务。
+    if (infoOut != null) {
+      String firstText(String tag) {
+        for (final e in doc.descendants.whereType<XmlElement>()) {
+          if (e.name.local == tag) {
+            final t = e.innerText.trim();
+            if (t.isNotEmpty) return t;
+          }
+        }
+        return '';
+      }
+
+      final fn = firstText('friendlyName');
+      final dt = firstText('deviceType');
+      infoOut.friendlyName = fn.isEmpty ? null : fn;
+      infoOut.deviceType = dt.isEmpty ? null : dt;
+      for (final svc in doc.descendants
+          .whereType<XmlElement>()
+          .where((e) => e.name.local == 'service')) {
+        String childText(String tag) {
+          final t = svc.children
+                  .whereType<XmlElement>()
+                  .where((e) => e.name.local == tag)
+                  .firstOrNull
+                  ?.innerText
+                  .trim() ??
+              '';
+          return t;
+        }
+
+        final type = childText('serviceType');
+        final url = childText('controlURL');
+        if (type.isEmpty && url.isEmpty) continue;
+        infoOut.services.add(
+          '${type.isEmpty ? '(无 serviceType)' : type} -> '
+          '${url.isEmpty ? '(无 controlURL)' : url}',
+        );
+      }
     }
 
     final urlBaseStr = doc.descendants
@@ -812,6 +989,9 @@ class SsdpDiscoveryService {
             ?.innerText
             .trim() ??
         locationUri.host;
+    if (infoOut != null && friendlyName.isNotEmpty) {
+      infoOut.friendlyName = friendlyName;
+    }
 
     final modelName = readDirectTag(matchedDevice, 'modelName') ??
         doc.descendants

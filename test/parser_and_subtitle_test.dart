@@ -465,6 +465,59 @@ Dialogue: 0,0:00:10.50,0:00:13.25,Default,,0,0,0,,{\\pos(100,200)}第一行\\N�
         'http://192.168.123.174:49152/avtransport/control',
       );
     });
+
+    test('records the device service list even when AVTransport is missing', () {
+      // 诊断面板要能展示设备自己声明的服务，即便它被判定为"非渲染器"。
+      const xml = '<root><device>'
+          '<deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>'
+          '<friendlyName>客厅电视</friendlyName>'
+          '<serviceList><service>'
+          '<serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType>'
+          '<controlURL>/upnp/control/ContentDirectory1</controlURL>'
+          '</service></serviceList>'
+          '</device></root>';
+      final info = DescriptionInfo();
+      final dev = SsdpDiscoveryService.parseDeviceDescriptionXml(
+        xml,
+        Uri.parse('http://192.168.1.9:49152/description.xml'),
+        infoOut: info,
+      );
+      expect(dev, isNull);
+      expect(info.friendlyName, '客厅电视');
+      expect(info.deviceType, contains('MediaServer'));
+      expect(info.services, hasLength(1));
+      expect(info.services.single, contains('ContentDirectory'));
+      expect(info.services.single, contains('/upnp/control/ContentDirectory1'));
+    });
+
+    test('probe info exposes identity and services for a renderer', () {
+      const xml = '<root><device>'
+          '<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>'
+          '<friendlyName>极光快投</friendlyName>'
+          '<serviceList><service>'
+          '<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>'
+          '<controlURL>192.168.123.174:49152/avtransport/control</controlURL>'
+          '</service></serviceList>'
+          '</device></root>';
+      final info = DescriptionInfo();
+      final dev = SsdpDiscoveryService.parseDeviceDescriptionXml(
+        xml,
+        Uri.parse('http://192.168.123.174:49152/description.xml'),
+        infoOut: info,
+      );
+      expect(dev, isNotNull);
+      expect(info.friendlyName, '极光快投');
+      expect(info.services.single,
+          'urn:schemas-upnp-org:service:AVTransport:1 -> 192.168.123.174:49152/avtransport/control');
+      final probe = DlnaDescriptionProbe(
+        location: 'http://192.168.123.174:49152/description.xml',
+        device: dev,
+        friendlyName: info.friendlyName,
+        deviceType: info.deviceType,
+        services: info.services,
+      );
+      expect(probe.ok, isTrue);
+    });
   });
   group('ScrapeRouter', () {
     test('routes anime titles to Bangumi first in auto mode', () {

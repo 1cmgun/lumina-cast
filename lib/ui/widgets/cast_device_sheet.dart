@@ -6,6 +6,7 @@ import '../../app/theme.dart';
 import '../../models/cast_device.dart';
 import '../../models/media_item.dart';
 import '../../services/cast/cast_manager.dart';
+import '../../services/cast/dlna_service.dart';
 
 Future<void> showCastDeviceSheet(
   BuildContext context, {
@@ -101,6 +102,14 @@ class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
           dev != null ? '已添加设备：${dev.name}' : '未能识别该地址的 DLNA AVTransport 服务（可直接填 192.168.x.x:1900 试单播探测）',
         ),
       ),
+    );
+  }
+
+  /// 展示每个描述地址的原始返回，便于用一张截图定位设备到底回了什么。
+  void _showDescriptionProbes(List<DlnaDescriptionProbe> probes) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => _DescriptionProbesDialog(probes: probes),
     );
   }
 
@@ -228,6 +237,34 @@ class _CastDeviceSheetState extends ConsumerState<_CastDeviceSheet> {
                   style: const TextStyle(
                     fontSize: 10,
                     color: AppTheme.textSecondary,
+                  ),
+                ),
+              ],
+              if (diagnostics.probes.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                InkWell(
+                  onTap: () => _showDescriptionProbes(diagnostics.probes),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.bug_report_outlined,
+                          size: 14,
+                          color: AppTheme.accent,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          '查看描述详情（${diagnostics.probes.length} 个地址的原始返回）',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: AppTheme.accent,
+                            decoration: TextDecoration.underline,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ],
@@ -425,6 +462,133 @@ class _ModeChip extends StatelessWidget {
       side: BorderSide(
         color: selected ? AppTheme.accent : AppTheme.border,
       ),
+    );
+  }
+}
+
+/// 「描述详情」弹窗：列出每个 LOCATION 的读取结果，包括设备自己写的
+/// serviceType / controlURL 原文和描述 XML 片段（不可见字符已转义）。
+class _DescriptionProbesDialog extends StatelessWidget {
+  const _DescriptionProbesDialog({required this.probes});
+
+  final List<DlnaDescriptionProbe> probes;
+
+  @override
+  Widget build(BuildContext context) {
+    final maxHeight = MediaQuery.of(context).size.height * 0.8;
+    return AlertDialog(
+      backgroundColor: AppTheme.surfaceElevated,
+      title: const Text('描述详情', style: TextStyle(fontSize: 17)),
+      contentPadding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      content: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxHeight - 140),
+        child: SizedBox(
+          width: double.maxFinite,
+          child: ListView.separated(
+            shrinkWrap: true,
+            itemCount: probes.length,
+            separatorBuilder: (_, __) => const Divider(
+              height: 20,
+              color: AppTheme.border,
+            ),
+            itemBuilder: (ctx, i) => _ProbeTile(index: i, probe: probes[i]),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(ctx).pop(),
+          child: const Text('关闭'),
+        ),
+      ],
+    );
+  }
+}
+
+class _ProbeTile extends StatelessWidget {
+  const _ProbeTile({required this.index, required this.probe});
+
+  final int index;
+  final DlnaDescriptionProbe probe;
+
+  @override
+  Widget build(BuildContext context) {
+    const mono = TextStyle(
+      fontSize: 10.5,
+      height: 1.45,
+      fontFamily: 'monospace',
+      color: AppTheme.textSecondary,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(
+              probe.ok ? Icons.check_circle_outline : Icons.error_outline,
+              size: 15,
+              color: probe.ok ? Colors.greenAccent : Colors.orangeAccent,
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                '地址 ${index + 1}：${probe.ok ? '已识别' : '未识别'}',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: AppTheme.textPrimary,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        SelectableText('LOCATION: ${probe.location}', style: mono),
+        if (probe.friendlyName != null && probe.friendlyName!.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: SelectableText('friendlyName: ${probe.friendlyName}', style: mono),
+          ),
+        if (probe.deviceType != null && probe.deviceType!.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: SelectableText('deviceType: ${probe.deviceType}', style: mono),
+          ),
+        if (probe.error != null && probe.error!.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: SelectableText(
+              '错误: ${probe.error}',
+              style: mono.copyWith(color: AppTheme.accent),
+            ),
+          ),
+        if (probe.services.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          const Text(
+            '设备声明的服务（原文）:',
+            style: TextStyle(fontSize: 11, color: AppTheme.textPrimary),
+          ),
+          const SizedBox(height: 2),
+          for (final s in probe.services)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 1),
+              child: SelectableText('· $s', style: mono),
+            ),
+        ],
+        if (probe.rawSnippet.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: AppTheme.surface,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: AppTheme.border),
+            ),
+            child: SelectableText(probe.rawSnippet, style: mono),
+          ),
+        ],
+      ],
     );
   }
 }
