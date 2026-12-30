@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:xml/xml.dart';
 
+import '../../core/constants.dart';
 import '../../models/cast_device.dart';
 
 class DlnaPositionInfo {
@@ -58,7 +59,7 @@ class DlnaDiscoveryReport {
         : unicastText;
     return '本机: $ipText · $lockText$packets · 描述地址: $rawLocationsCount'
         ' · 描述读取失败: $descriptionFailures · 无播放服务: $nonRendererDescriptions'
-        ' · 渲染器: ${devices.length}';
+        ' · 渲染器: ${devices.length} · v${AppConstants.appVersion}';
   }
 
   /// 扫描结果的一句话诊断，让用户不接电脑也能看出卡在哪一步。
@@ -113,15 +114,36 @@ class SsdpDiscoveryService {
   /// discovered device unreadable.
   static final RegExp _junkChars = RegExp(
     r'[\u0000-\u001F\u007F-\u009F\u00A0\u00AD\u1680\u2000-\u200F'
-    r'\u2028-\u202F\u205F\u2060\u3000\uFEFF]',
+    r'\u2028-\u202F\u205F\u2060\u3000\uFEFF\uFFFD]',
   );
 
   /// Cleans a raw `LOCATION` value and makes sure it carries a scheme.
+  ///
+  /// Besides stripping invisible characters, anything before the first
+  /// `http://` / `https://` is dropped: some receivers prefix the header
+  /// value with arbitrary bytes (which decode to U+FFFD or stray letters),
+  /// and any such prefix makes the whole address unusable.
   static String sanitizeLocationUrl(String raw) {
     var s = raw.replaceAll(_junkChars, '').trim();
     if (s.isEmpty) return '';
-    if (s.startsWith('//')) return 'http:$s';
-    if (!s.contains('://')) return 'http://$s';
+    final lower = s.toLowerCase();
+    final http = lower.indexOf('http://');
+    final https = lower.indexOf('https://');
+    int start = -1;
+    if (http >= 0 && https >= 0) {
+      start = http < https ? http : https;
+    } else if (http >= 0) {
+      start = http;
+    } else if (https >= 0) {
+      start = https;
+    }
+    if (start > 0) {
+      s = s.substring(start).trim();
+    }
+    if (start < 0 && !s.contains('://')) {
+      // 没有 scheme：可能是 host:port/path 或 //host/path
+      return s.startsWith('//') ? 'http:$s' : 'http://$s';
+    }
     return s;
   }
 

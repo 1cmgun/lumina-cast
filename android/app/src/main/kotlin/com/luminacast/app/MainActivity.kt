@@ -415,14 +415,25 @@ class MainActivity : FlutterActivity() {
             val junk = code <= 0x20 || code == 0x7F || code in 0x80..0xA0 ||
                 code == 0xAD || code == 0x1680 || code in 0x2000..0x200F ||
                 code in 0x2028..0x202F || code == 0x205F || code == 0x2060 ||
-                code == 0x3000 || code == 0xFEFF
+                code == 0x3000 || code == 0xFEFF || code == 0xFFFD
             if (!junk) sb.append(ch)
         }
         val s = sb.toString().trim()
         if (s.isEmpty()) return ""
-        if (s.startsWith("//")) return "http:$s"
-        if (!s.contains("://")) return "http://$s"
-        return s
+        val lower = s.lowercase()
+        val http = lower.indexOf("http://")
+        val https = lower.indexOf("https://")
+        val start = when {
+            http >= 0 && https >= 0 -> minOf(http, https)
+            http >= 0 -> http
+            https >= 0 -> https
+            else -> -1
+        }
+        val cut = if (start > 0) s.substring(start).trim() else s
+        if (start < 0 && !cut.contains("://")) {
+            return if (cut.startsWith("//")) "http:$cut" else "http://$cut"
+        }
+        return cut
     }
 
     override fun onDestroy() {

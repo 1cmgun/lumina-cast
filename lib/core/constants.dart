@@ -2,6 +2,10 @@ class AppConstants {
   AppConstants._();
 
   static const String appName = 'LuminaCast';
+
+  /// 与 pubspec.yaml 的 version 保持一致，显示在设置页与投屏诊断行里，
+  /// 方便确认手机上装的是哪一版。
+  static const String appVersion = '1.0.10+11';
   static const String tmdbBaseUrl = 'https://api.themoviedb.org/3';
   static const String tmdbImageBaseUrl = 'https://image.tmdb.org/t/p';
   static const String secureTmdbKey = 'tmdb_api_key';

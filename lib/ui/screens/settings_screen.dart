@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../app/theme.dart';
+import '../../core/constants.dart';
 import '../../providers/library_provider.dart';
 import '../../services/proxy/local_media_proxy_server.dart';
 import '../../services/scraper/tmdb_service.dart';
@@ -522,6 +523,17 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
               ],
             ),
           ),
+          const SizedBox(height: 20),
+          Center(
+            child: Text(
+              '${AppConstants.appName} ${AppConstants.appVersion}',
+              style: const TextStyle(
+                fontSize: 12,
+                color: AppTheme.textSecondary,
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
         ],
       ),
     );

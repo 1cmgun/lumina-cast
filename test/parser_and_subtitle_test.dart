@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lumina_cast/core/constants.dart';
 import 'package:lumina_cast/models/cast_device.dart';
 import 'package:lumina_cast/models/media_item.dart';
 import 'package:lumina_cast/services/cast/dlna_service.dart';
@@ -220,6 +221,8 @@ Dialogue: 0,0:00:10.50,0:00:13.25,Default,,0,0,0,,{\\pos(100,200)}第一行\\N�
       expect(summary, contains('描述读取失败: 1'));
       expect(summary, contains('无播放服务: 2'));
       expect(summary, contains('渲染器: 0'));
+      // 诊断行带版本号，截图即可确认手机上装的是哪一版
+      expect(summary, contains('v${AppConstants.appVersion}'));
     });
 
     test('HTML instead of a device description is a read failure', () {
@@ -381,6 +384,18 @@ Dialogue: 0,0:00:10.50,0:00:13.25,Default,,0,0,0,,{\\pos(100,200)}第一行\\N�
         'http://192.168.1.9:49152/description.xml',
       );
       expect(SsdpDiscoveryService.sanitizeLocationUrl('  \u200B '), '');
+
+      // 任意前缀（乱码替换符、中文、标点）都截到第一个 http:// 为止
+      expect(
+        SsdpDiscoveryService.sanitizeLocationUrl(
+            '\uFFFD乱码http://192.168.1.9:49152/description.xml'),
+        'http://192.168.1.9:49152/description.xml',
+      );
+      expect(
+        SsdpDiscoveryService.sanitizeLocationUrl(
+            'LOCATION: https://192.168.1.9:49152/description.xml'),
+        'https://192.168.1.9:49152/description.xml',
+      );
     });
 
     test('outcome text blames a malformed LOCATION when parsing failed', () {
