@@ -497,7 +497,7 @@ class _DescriptionProbesDialog extends StatelessWidget {
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(ctx).pop(),
+          onPressed: () => Navigator.of(context).pop(),
           child: const Text('关闭'),
         ),
       ],

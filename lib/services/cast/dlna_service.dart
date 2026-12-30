@@ -638,7 +638,7 @@ class SsdpDiscoveryService {
       }
       xmlText = utf8.decode(resp.bodyBytes, allowMalformed: true);
       if (xmlText.trim().isEmpty) {
-        const err = 'desc(${uri.host}) empty response';
+        final err = 'desc(${uri.host}) empty response';
         errorsOut?.add(err);
         return DlnaDescriptionProbe(location: cleaned, error: err);
       }
