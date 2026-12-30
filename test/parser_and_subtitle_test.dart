@@ -413,6 +413,58 @@ Dialogue: 0,0:00:10.50,0:00:13.25,Default,,0,0,0,,{\\pos(100,200)}第一行\\N�
       );
       expect(report.describeOutcome(), contains('地址格式异常'));
     });
+
+    test('resolves controlURL written without a scheme (极光快投 quirk)', () {
+      final base = Uri.parse('http://192.168.123.174:49152/description.xml');
+      expect(
+        SsdpDiscoveryService.resolveControlUrl(
+            base, '192.168.123.174:49152/avtransport/control'),
+        'http://192.168.123.174:49152/avtransport/control',
+      );
+      expect(
+        SsdpDiscoveryService.resolveControlUrl(base, '192.168.123.174:49152'),
+        'http://192.168.123.174:49152',
+      );
+      expect(
+        SsdpDiscoveryService.resolveControlUrl(base, '/upnp/control/AVTransport1'),
+        'http://192.168.123.174:49152/upnp/control/AVTransport1',
+      );
+      expect(
+        SsdpDiscoveryService.resolveControlUrl(
+            base, '//192.168.123.174:49152/avtransport/control'),
+        'http://192.168.123.174:49152/avtransport/control',
+      );
+      expect(
+        SsdpDiscoveryService.resolveControlUrl(
+            base, '\u200B192.168.123.174:49152/avtransport/control'),
+        'http://192.168.123.174:49152/avtransport/control',
+      );
+      expect(SsdpDiscoveryService.resolveControlUrl(base, '   '), isNull);
+    });
+
+    test('parses a description whose controlURL lacks the http:// prefix', () {
+      // 极光快投的描述里 controlURL 写成 host:port/path，以前
+      // baseUri.resolve 会抛 FormatException，整台设备被当成读取失败。
+      const xml = '<root><device>'
+          '<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>'
+          '<friendlyName>极光快投</friendlyName>'
+          '<UDN>uuid:aurora-175</UDN>'
+          '<serviceList><service>'
+          '<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>'
+          '<controlURL>192.168.123.174:49152/avtransport/control</controlURL>'
+          '</service></serviceList>'
+          '</device></root>';
+      final dev = SsdpDiscoveryService.parseDeviceDescriptionXml(
+        xml,
+        Uri.parse('http://192.168.123.174:49152/description.xml'),
+      );
+      expect(dev, isNotNull);
+      expect(dev!.name, '极光快投');
+      expect(
+        dev.avTransportControlUrl,
+        'http://192.168.123.174:49152/avtransport/control',
+      );
+    });
   });
   group('ScrapeRouter', () {
     test('routes anime titles to Bangumi first in auto mode', () {

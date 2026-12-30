@@ -573,9 +573,48 @@ class SsdpDiscoveryService {
         errorsOut?.add('desc(${uri.host}) empty response');
         return null;
       }
-      return parseDeviceDescriptionXml(xmlText, uri);
+      try {
+        return parseDeviceDescriptionXml(xmlText, uri);
+      } on FormatException catch (e) {
+        errorsOut?.add('desc(${uri.host}) 描述解析失败: ${e.message}');
+        return null;
+      }
     } catch (e) {
       errorsOut?.add('desc($cleaned): $e');
+      return null;
+    }
+  }
+
+  /// Resolves a `<controlURL>` value from a device description against the
+  /// description's own URL.
+  ///
+  /// Some receivers (e.g. 极光快投) write the control URL without a scheme,
+  /// like `192.168.123.174:49152/avtransport/control`. `Uri.resolve` then
+  /// throws "Scheme not starting with alphabetic character (at character 1)",
+  /// which used to abort parsing of the whole description so the device was
+  /// reported as unreadable. Returns null when the value cannot be turned
+  /// into an absolute http(s) URL.
+  static String? resolveControlUrl(Uri base, String raw) {
+    final s = raw.replaceAll(_junkChars, '').trim();
+    if (s.isEmpty) return null;
+    final lower = s.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://')) {
+      final u = Uri.tryParse(s);
+      return (u != null && u.host.isNotEmpty) ? u.toString() : null;
+    }
+    if (s.startsWith('//')) {
+      final u = Uri.tryParse('${base.scheme}:$s');
+      return (u != null && u.host.isNotEmpty) ? u.toString() : null;
+    }
+    // `host:port/path` or `host:port` written without a scheme.
+    if (RegExp(r'^[A-Za-z0-9.\-\[\]:]+:\d+(/.*)?$').hasMatch(s)) {
+      final u = Uri.tryParse('http://$s');
+      return (u != null && u.host.isNotEmpty) ? u.toString() : null;
+    }
+    // Relative path: let resolve handle it, but never let it throw.
+    try {
+      return base.resolve(s).toString();
+    } catch (_) {
       return null;
     }
   }
@@ -651,7 +690,8 @@ class SsdpDiscoveryService {
             '';
         if (controlUrl.isEmpty) continue;
 
-        final resolved = baseUri.resolve(controlUrl).toString();
+        final resolved = resolveControlUrl(baseUri, controlUrl);
+        if (resolved == null) continue;
         if (serviceType.contains('avtransport')) {
           localAv = resolved;
         } else if (serviceType.contains('renderingcontrol')) {
@@ -689,7 +729,8 @@ class SsdpDiscoveryService {
                 .trim() ??
             '';
         if (controlUrl.isEmpty) continue;
-        final resolved = baseUri.resolve(controlUrl).toString();
+        final resolved = resolveControlUrl(baseUri, controlUrl);
+        if (resolved == null) continue;
         if (serviceType.contains('avtransport')) {
           avTransportControlUrl = resolved;
         } else if (serviceType.contains('renderingcontrol')) {
@@ -716,7 +757,9 @@ class SsdpDiscoveryService {
                 .trim() ??
             '';
         if (controlUrl.isEmpty) continue;
-        avTransportControlUrl = baseUri.resolve(controlUrl).toString();
+        final resolved = resolveControlUrl(baseUri, controlUrl);
+        if (resolved == null) continue;
+        avTransportControlUrl = resolved;
         break;
       }
     }
@@ -744,7 +787,7 @@ class SsdpDiscoveryService {
             ?.innerText
             .trim();
         if (loose != null && loose.isNotEmpty) {
-          avTransportControlUrl = baseUri.resolve(loose).toString();
+          avTransportControlUrl = resolveControlUrl(baseUri, loose);
         }
       }
     }
