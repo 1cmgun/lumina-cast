@@ -442,6 +442,91 @@ Dialogue: 0,0:00:10.50,0:00:13.25,Default,,0,0,0,,{\\pos(100,200)}第一行\\N�
       expect(SsdpDiscoveryService.resolveControlUrl(base, '   '), isNull);
     });
 
+    test('resolves HappyCast _urn: controlURL relative to the description', () {
+      // 极光快投(175) 的真实描述：controlURL 是
+      // `_urn:schemas-upnp-org:service:AVTransport_control`。
+      // `Uri.resolve` 把 `_urn:` 当成非法 scheme 抛
+      // "Scheme not starting with alphabetic character"（用户截图里的那条）。
+      final base = Uri.parse('http://192.168.123.174:49152/description.xml');
+      expect(
+        SsdpDiscoveryService.resolveControlUrl(
+            base, '_urn:schemas-upnp-org:service:AVTransport_control'),
+        'http://192.168.123.174:49152/'
+        '_urn:schemas-upnp-org:service:AVTransport_control',
+      );
+      expect(
+        SsdpDiscoveryService.resolveControlUrl(
+            base, '_urn:schemas-upnp-org:service:RenderingControl_control'),
+        'http://192.168.123.174:49152/'
+        '_urn:schemas-upnp-org:service:RenderingControl_control',
+      );
+      final nested =
+          Uri.parse('http://192.168.123.174:49152/dlna/Render/description.xml');
+      expect(
+        SsdpDiscoveryService.resolveControlUrl(
+            nested, '_urn:schemas-upnp-org:service:AVTransport_control'),
+        'http://192.168.123.174:49152/dlna/Render/'
+        '_urn:schemas-upnp-org:service:AVTransport_control',
+      );
+    });
+
+    test('parses the real 极光快投(175) description with _urn controlURLs', () {
+      const xml = '<?xml version="1.0"?>\r\n'
+          '<root xmlns="urn:schemas-upnp-org:device-1-0">\r\n'
+          '<specVersion><major>1</major><minor>0</minor></specVersion>\r\n'
+          '<device>\r\n'
+          '<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>\r\n'
+          '<presentationURL>/</presentationURL>\r\n'
+          '<friendlyName>极光快投(175)</friendlyName>\r\n'
+          '<manufacturer>LEBO</manufacturer>\r\n'
+          '<modelName>HappyCast</modelName>\r\n'
+          '<UDN>uuid:F7CA5454-3F48-4390-8009-ec45fb45625e</UDN>\r\n'
+          '<serviceList>\r\n'
+          '<service>\r\n'
+          '<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>\r\n'
+          '<serviceId>urn:upnp-org:serviceId:AVTransport</serviceId>\r\n'
+          '<SCPDURL>/dlna/Render/AVTransport_scpd.xml</SCPDURL>\r\n'
+          '<controlURL>_urn:schemas-upnp-org:service:AVTransport_control</controlURL>\r\n'
+          '<eventSubURL>_urn:schemas-upnp-org:service:AVTransport_event</eventSubURL>\r\n'
+          '</service>\r\n'
+          '<service>\r\n'
+          '<serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>\r\n'
+          '<controlURL>_urn:schemas-upnp-org:service:ConnectionManager_control</controlURL>\r\n'
+          '</service>\r\n'
+          '<service>\r\n'
+          '<serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>\r\n'
+          '<controlURL>_urn:schemas-upnp-org:service:RenderingControl_control</controlURL>\r\n'
+          '</service>\r\n'
+          '</serviceList>\r\n'
+          '</device>\r\n'
+          '</root>';
+      final info = DescriptionInfo();
+      final dev = SsdpDiscoveryService.parseDeviceDescriptionXml(
+        xml,
+        Uri.parse('http://192.168.123.174:49152/description.xml'),
+        infoOut: info,
+      );
+      expect(dev, isNotNull);
+      expect(dev!.name, '极光快投(175)');
+      expect(dev.id, 'uuid:F7CA5454-3F48-4390-8009-ec45fb45625e');
+      expect(
+        dev.avTransportControlUrl,
+        'http://192.168.123.174:49152/'
+        '_urn:schemas-upnp-org:service:AVTransport_control',
+      );
+      expect(
+        dev.renderingControlUrl,
+        'http://192.168.123.174:49152/'
+        '_urn:schemas-upnp-org:service:RenderingControl_control',
+      );
+      expect(info.services, hasLength(3));
+      expect(
+        info.services.first,
+        'urn:schemas-upnp-org:service:AVTransport:1 -> '
+        '_urn:schemas-upnp-org:service:AVTransport_control',
+      );
+    });
+
     test('parses a description whose controlURL lacks the http:// prefix', () {
       // 极光快投的描述里 controlURL 写成 host:port/path，以前
       // baseUri.resolve 会抛 FormatException，整台设备被当成读取失败。

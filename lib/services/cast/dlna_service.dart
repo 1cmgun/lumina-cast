@@ -743,12 +743,21 @@ class SsdpDiscoveryService {
       final u = Uri.tryParse('http://$s');
       return (u != null && u.host.isNotEmpty) ? u.toString() : null;
     }
-    // Relative path: let resolve handle it, but never let it throw.
-    try {
-      return base.resolve(s).toString();
-    } catch (_) {
-      return null;
-    }
+    // Relative path: resolve by hand instead of `base.resolve(s)`.
+    // `Uri.resolve` treats any `xxx:` prefix as a scheme and throws
+    // "Scheme not starting with alphabetic character" for values like
+    // `_urn:schemas-upnp-org:service:AVTransport_control` — which is
+    // exactly what 极光快投 / HappyCast writes as its AVTransport
+    // controlURL. Joining against the description URL's directory keeps
+    // the colon in the path, where it is perfectly legal.
+    final basePath = base.path;
+    final lastSlash = basePath.lastIndexOf('/');
+    final dir = lastSlash >= 0 ? basePath.substring(0, lastSlash + 1) : '/';
+    var rel = s.startsWith('/') ? s : '$dir$s';
+    if (!rel.startsWith('/')) rel = '/$rel';
+    final joined = Uri.tryParse('${base.scheme}://${base.authority}$rel');
+    if (joined == null || joined.host.isEmpty) return null;
+    return joined.toString();
   }
 
   static CastDevice? parseDeviceDescriptionXml(
